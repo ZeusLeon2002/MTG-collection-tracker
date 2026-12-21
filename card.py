@@ -3,7 +3,7 @@
 #  Maintainer: Matthew Buglass
 #  Website: matthewbuglass.com
 #  Date: 9/22/21, 5:41 PM
-import json
+from typing import Any, Optional, Tuple
 
 """
 Stores the data for a MTG Card
@@ -11,18 +11,21 @@ Stores the data for a MTG Card
 
 
 class Card:
-    def __init__(self, j:json):
-        self.name = j["name"].replace(",", "").strip()
+    def __init__(self, j: dict[str, Any]):
+        self.name = j["name"].strip()
         self.rarity = j["rarity"].strip()
         self.id = j["id"].strip()
         self.uri = j["scryfall_uri"].strip()
         self.lang = j["lang"].strip()
-        self.super_type, self.type, self.sub_type = self.split_types(j["type_line"])
+        type_line = j.get("type_line") or " // ".join(
+            face["type_line"] for face in j.get("card_faces", []) if face.get("type_line")
+        )
+        self.super_type, self.type, self.sub_type = self.split_types(type_line)
         self.foil = j["foil"]
         self.nonfoil = j["nonfoil"]
         self.set_name = j["set_name"].strip()
         self.collector_number = j["collector_number"]
-        self.artist = j["artist"].replace(",", "").strip()
+        self.artist = j["artist"].strip()
         try:
             self.image_uris = j["image_uris"]
         except KeyError:
@@ -42,17 +45,29 @@ class Card:
         self.price_usd = j["prices"]["usd"]
         self.price_foil_usd = j["prices"]["usd_foil"]
         self.price_etched_usd = j["prices"]["usd_etched"]
+        colors = j.get("color_identity")
+        if not colors:
+            colors = sorted({
+                color
+                for face in j.get("card_faces", [])
+                for color in face.get("color_identity", [])
+            })
+        self.color_identity = "".join(colors)
 
-    def get_csv_line(self) -> str:
-        """
-        Returns a string to be appended as a line in a csv file
-        
-        :return string: csv formated string representation of a card
-        """
-        return "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n".format(
+    def to_csv_row(self) -> list[Any]:
+        values = (
             self.name, self.rarity, self.id, self.uri, self.lang, self.super_type, self.type,
             self.sub_type, self.foil, self.nonfoil, self.set_name, self.collector_number, self.artist,
-            self.illustration_id, self.booster, self.price_usd, self.price_foil_usd, self.price_etched_usd)
+            self.illustration_id, self.booster, self.price_usd, self.price_foil_usd, self.price_etched_usd,
+            self.color_identity,
+        )
+        return [self._spreadsheet_safe(value) for value in values]
+
+    @staticmethod
+    def _spreadsheet_safe(value: Any) -> Any:
+        if isinstance(value, str) and value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+            return "'" + value
+        return value
 
     def get_csv_header(self) -> str:
         """
@@ -62,16 +77,10 @@ class Card:
         """
         return "name,rarity,id,uri,lang,super_type,type,sub_type,foil,nonfoil,set_name," \
                "collector_number,artist,illustration_id,booster,price_usd,price_foil_usd," \
-               "price_etched_usd\n"
-
-    def print_string(self):
-        """
-        Prints a card's data to console
-        """
-        print(self.get_csv_line())
+               "price_etched_usd,color_identity\n"
 
     @staticmethod
-    def split_types(type_line) -> (str, str, str):
+    def split_types(type_line: str) -> Tuple[Optional[str], str, Optional[str]]:
         """
         Splits the creature type into super-type, type, and sub-type
         
@@ -99,6 +108,3 @@ class Card:
             else:
                 return split_spaces[0].strip(), split_spaces[1].strip(), split_hyphen[1].strip()
 
-    # @classmethod
-    # def from_json(cls, j):
-    #     return Card(**json.loads(j))

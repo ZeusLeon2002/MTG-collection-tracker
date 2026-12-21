@@ -130,3 +130,6 @@ dmypy.json
 
 # Other folders
 .idea/
+collection_tracker.sqlite3
+collection_tracker.sqlite3-journal
+images/cache/
