@@ -1,1478 +1,1622 @@
-import csv
-import io
-import os
-import re
-import sqlite3
+"""Desktop interface for the collection tracker (Qt for Python)."""
 import sys
-import tkinter as tk
 import threading
 import time
-from decimal import Decimal, InvalidOperation
+import json
+from datetime import datetime, timezone
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from typing import Any
-from urllib.parse import urlparse
-from uuid import UUID
+from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPersistentModelIndex, QObject, QPoint, QRect, QSortFilterProxyModel, QSize, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QPixmap
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox, QCheckBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QGraphicsBlurEffect, QMainWindow, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter, QTabWidget, QTableView, QToolButton, QInputDialog, QScrollArea, QStyle, QStyleOptionTabWidgetFrame, QVBoxLayout, QWidget
+from app_paths import APP_DATA_DIR, CATALOG_DIR, DATABASE_PATH, ICON_PATH, IMAGE_CACHE_DIR
+from app_version import VERSION
+from appearance import COLOR_ROLE, ColorDelegate, apply_theme, mono_icon
+from card_viewer import CardViewer, PreviewLabel
+from card_browser import CardBrowser, ImageGrid, ThumbnailLoader, set_foil_intensity
+from card_languages import language_name
+from card_languages import LANGUAGE_NAMES
+from card_filters import CardFilters, matches_card
+from collection_exchange import export_collection_text, import_collection_text
+from collection_store import CollectionStore, import_collection
+from exchange_dialogs import ExportPreviewDialog, ImportSourceDialog, InventoryPrintingDialog
+from deck_service import DeckStore
+from deck_ui import DeckPanel
+from download_widget import DownloadIndicator
+from image_estimate import estimate_images
+from image_service import load_preview
+from image_cache import compact_cache
+from i18n import get_language, set_language, set_widget_text, show_information, show_question, show_warning, translate_tree, tr
+from main import catalog_files, _catalog_timestamp, download_all_images, get_bulk_metadata, update_catalog
+from network_status import network_failed
+from setup_wizard import FirstRunWizard
+from ui_state import decode_state, encode_state
+from update_installer import can_install_deb, launch_install
+from update_service import check_for_update, download_update
+from visual_index import build_index, indexable_count
+ROW_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+SORT_ROLE = ROW_ROLE + 1
+CATALOG_COLUMNS = (('display_name', 'Card'), ('set_code', 'Set'), ('collector_number', 'No.'), ('lang', 'Language'), ('rarity', 'Rarity'), ('color_identity', 'Color'), ('price_usd', 'Regular USD'), ('price_foil_usd', 'Foil USD'), ('deck_usage', 'In decks'))
+INVENTORY_COLUMNS = (('display_name', 'Card'), ('set_code', 'Set'), ('collector_number', 'No.'), ('lang', 'Language'), ('color_identity', 'Color'), ('rarity', 'Rarity'), ('finish', 'Finish'), ('quantity', 'Copies'), ('unit_price', 'Unit price'), ('total', 'Subtotal'), ('deck_usage', 'In decks'))
 
-import requests
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+class CardTableModel(QAbstractTableModel):
 
+    def __init__(self, columns, parent=None):
+        super().__init__(parent)
+        self.columns = columns
+        self.rows = []
 
-PROJECT_DIR = Path(__file__).resolve().parent
-RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", PROJECT_DIR))
-APP_DATA_DIR = (
-    Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "MTG Collection Tracker"
-    if getattr(sys, "frozen", False)
-    else PROJECT_DIR
-)
-CATALOG_DIR = APP_DATA_DIR / "price_data"
-DATABASE_PATH = APP_DATA_DIR / "collection_tracker.sqlite3"
-IMAGE_CACHE_DIR = APP_DATA_DIR / "images" / "cache"
-APP_ICON_PNG_PATH = RESOURCE_DIR / "assets" / "app_icon.png"
-APP_ICON_ICO_PATH = RESOURCE_DIR / "assets" / "app_icon.ico"
-SCRYFALL_HEADERS = {"User-Agent": "MTG-collection-tracker/1.0"}
-MAX_IMAGE_BYTES = 5_000_000
-IMAGE_SIZE_SAMPLE_AVERAGE_BYTES = 14_173
+    def rowCount(self, parent: QModelIndex | QPersistentModelIndex=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
 
+    def columnCount(self, parent: QModelIndex | QPersistentModelIndex=QModelIndex()):
+        return 0 if parent.isValid() else len(self.columns)
 
-class CollectionStore:
-    def __init__(self, database_path: Path):
-        database_path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(database_path)
-        self.connection.row_factory = sqlite3.Row
-        self._create_schema()
+    def headerData(self, section: int, orientation: Qt.Orientation, role: int=Qt.ItemDataRole.DisplayRole):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return tr(self.columns[section][1])
+        return None
 
-    def get_preference(self, key: str, default: Any = True) -> Any:
-        row = self.connection.execute("SELECT value FROM app_meta WHERE key = ?", (key,)).fetchone()
-        if row is None:
-            return default
-        if not isinstance(default, bool):
-            return row["value"]
-        return row["value"] == "1"
-
-    def set_preference(self, key: str, value: bool | str):
-        stored_value = ("1" if value else "0") if isinstance(value, bool) else str(value)
-        with self.connection:
-            self.connection.execute(
-                "INSERT INTO app_meta(key, value) VALUES(?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, stored_value),
+    def retranslate(self):
+        if self.columns:
+            self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, len(self.columns) - 1)
+        if self.rows and self.columns:
+            self.dataChanged.emit(
+                self.index(0, 0), self.index(len(self.rows) - 1, len(self.columns) - 1),
+                [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole],
             )
 
-    def card_count(self) -> int:
-        return self.connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
-
-    def _create_schema(self):
-        with self.connection:
-            self.connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS cards (
-                    card_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    set_code TEXT NOT NULL DEFAULT '',
-                    set_name TEXT NOT NULL DEFAULT '',
-                    collector_number TEXT NOT NULL DEFAULT '',
-                    rarity TEXT NOT NULL DEFAULT '',
-                    nonfoil_available INTEGER NOT NULL DEFAULT 0,
-                    foil_available INTEGER NOT NULL DEFAULT 0,
-                    price_usd REAL,
-                    price_foil_usd REAL,
-                    color_identity TEXT NOT NULL DEFAULT ''
-                );
-                CREATE INDEX IF NOT EXISTS cards_name_idx ON cards(name COLLATE NOCASE);
-                CREATE INDEX IF NOT EXISTS cards_set_idx ON cards(set_code COLLATE NOCASE);
-                CREATE TABLE IF NOT EXISTS inventory (
-                    card_id TEXT NOT NULL,
-                    finish TEXT NOT NULL CHECK (finish IN ('Normal', 'Foil')),
-                    quantity INTEGER NOT NULL CHECK (quantity > 0),
-                    PRIMARY KEY (card_id, finish)
-                );
-                CREATE TABLE IF NOT EXISTS app_meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                """
-            )
-            columns = {row[1] for row in self.connection.execute("PRAGMA table_info(cards)").fetchall()}
-            if "color_identity" not in columns:
-                with self.connection:
-                    self.connection.execute("ALTER TABLE cards ADD COLUMN color_identity TEXT NOT NULL DEFAULT ''")
-
-    @staticmethod
-    def _as_bool(value: str) -> int:
-        return int(str(value).strip().lower() in {"true", "1", "yes"})
-
-    @staticmethod
-    def _as_price(value: str):
-        if not value:
+    def data(self, index: QModelIndex | QPersistentModelIndex, role: int=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
             return None
-        try:
-            return float(Decimal(value))
-        except (InvalidOperation, ValueError):
-            return None
+        row = self.rows[index.row()]
+        if role == ROW_ROLE:
+            return row
+        key = self.columns[index.column()][0]
+        value = row.get(key)
+        if key == 'display_name' and (not value):
+            value = row.get('name')
+        if role == COLOR_ROLE:
+            return row.get('color_identity') or ''
+        if role == Qt.ItemDataRole.ToolTipRole and key == 'color_identity':
+            return ', '.join((tr(ColorDelegate.NAMES[c]) for c in 'WUBRG' if c in (value or ''))) or tr('Colorless')
+        if role == Qt.ItemDataRole.ToolTipRole and key == 'display_name':
+            return str(value or '')
+        if role == SORT_ROLE:
+            if value is None:
+                return -1 if key in {'price_usd', 'price_foil_usd', 'unit_price', 'total'} else ''
+            return value.casefold() if isinstance(value, str) else value
+        if role == Qt.ItemDataRole.DisplayRole:
+            if key == 'deck_usage':
+                return tr(str(value or ''))
+            if key == 'rarity':
+                return tr(str(value or ''))
+            if key in {'price_usd', 'price_foil_usd', 'unit_price', 'total'}:
+                return f'${value:,.2f}' if value is not None else '—'
+            if key == 'color_identity':
+                return ''
+            return '' if value is None else str(value)
+        return None
 
-    @staticmethod
-    def _set_code(uri: str) -> str:
-        parts = [part for part in urlparse(uri).path.split("/") if part]
-        if len(parts) >= 3 and parts[0] == "card":
-            return parts[1].upper()
-        return ""
+    def replace(self, rows):
+        self.beginResetModel()
+        self.rows = [dict(row) for row in rows]
+        self.endResetModel()
 
-    def sync_catalog(self, csv_path: Path) -> int:
-        if not csv_path.is_file():
-            raise FileNotFoundError(f"No se encontró el catálogo: {csv_path}")
-
-        stat = csv_path.stat()
-        signature = f"{csv_path.name}:{stat.st_size}:{stat.st_mtime_ns}"
-        existing = self.connection.execute(
-            "SELECT value FROM app_meta WHERE key = 'catalog_signature'"
-        ).fetchone()
-        card_count = self.connection.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
-        if existing and existing["value"] == signature and card_count:
-            return 0
-
-        inserted = 0
-        batch = []
-        required_columns = {"id", "name", "uri", "set_name", "collector_number"}
-        with csv_path.open("r", encoding="utf-8-sig", newline="") as catalog_file:
-            reader = csv.DictReader(catalog_file)
-            if not reader.fieldnames or not required_columns.issubset(reader.fieldnames):
-                raise ValueError("El CSV no tiene las columnas esperadas del catálogo Scryfall")
-
-            with self.connection:
-                for row in reader:
-                    card_id = (row.get("id") or "").strip()
-                    name = (row.get("name") or "").strip()
-                    if not card_id or not name:
-                        continue
-                    batch.append(
-                        (
-                            card_id,
-                            name,
-                            self._set_code(row.get("uri") or ""),
-                            (row.get("set_name") or "").strip(),
-                            (row.get("collector_number") or "").strip(),
-                            (row.get("rarity") or "").strip(),
-                            self._as_bool(row.get("nonfoil", "")),
-                            self._as_bool(row.get("foil", "")),
-                            self._as_price(row.get("price_usd", "")),
-                            self._as_price(row.get("price_foil_usd", "")),
-                            (row.get("color_identity") or "").strip().upper(),
-                        )
-                    )
-                    if len(batch) >= 2000:
-                        self._insert_cards(batch)
-                        inserted += len(batch)
-                        batch.clear()
-
-                if batch:
-                    self._insert_cards(batch)
-                    inserted += len(batch)
-
-                self.connection.execute(
-                    "INSERT INTO app_meta(key, value) VALUES('catalog_signature', ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (signature,),
-                )
-        return inserted
-
-    def _insert_cards(self, cards):
-        self.connection.executemany(
-            """
-            INSERT INTO cards (
-                card_id, name, set_code, set_name, collector_number, rarity,
-                nonfoil_available, foil_available, price_usd, price_foil_usd, color_identity
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(card_id) DO UPDATE SET
-                name = excluded.name,
-                set_code = excluded.set_code,
-                set_name = excluded.set_name,
-                collector_number = excluded.collector_number,
-                rarity = excluded.rarity,
-                nonfoil_available = excluded.nonfoil_available,
-                foil_available = excluded.foil_available,
-                price_usd = excluded.price_usd,
-                price_foil_usd = excluded.price_foil_usd,
-                color_identity = excluded.color_identity
-            """,
-            cards,
-        )
-
-    def search_cards(self, query: str, limit: int = 500):
-        query = query.strip()
-        if not query:
-            return []
-        pattern = f"%{query}%"
-        return self.connection.execute(
-            """
-            SELECT * FROM cards
-            WHERE name LIKE ? COLLATE NOCASE
-               OR set_code LIKE ? COLLATE NOCASE
-               OR set_name LIKE ? COLLATE NOCASE
-               OR collector_number LIKE ? COLLATE NOCASE
-            ORDER BY name COLLATE NOCASE, set_code, collector_number
-            LIMIT ?
-            """,
-            (pattern, pattern, pattern, pattern, limit),
-        ).fetchall()
-
-    def get_card(self, card_id: str):
-        return self.connection.execute(
-            "SELECT * FROM cards WHERE card_id = ?", (card_id,)
-        ).fetchone()
-
-    def find_import_card(self, name: str, set_code: str = "", collector_number: str = ""):
-        name = name.strip()
-        if not name:
-            return None
-        if set_code:
-            row = self.connection.execute(
-                "SELECT * FROM cards WHERE name = ? COLLATE NOCASE AND set_code = ? COLLATE NOCASE "
-                "AND (? = '' OR collector_number = ?) LIMIT 1",
-                (name, set_code, collector_number, collector_number),
-            ).fetchone()
-            if row:
-                return row
-        return self.connection.execute(
-            "SELECT * FROM cards WHERE name = ? COLLATE NOCASE ORDER BY set_code, collector_number LIMIT 1",
-            (name,),
-        ).fetchone()
-
-    def add_card(self, card_id: str, finish: str, quantity: int):
-        if quantity < 1:
-            raise ValueError("La cantidad debe ser mayor que cero")
-        card = self.get_card(card_id)
-        if not card:
-            raise ValueError("La carta ya no está en el catálogo")
-        available = card["foil_available"] if finish == "Foil" else card["nonfoil_available"]
-        if not available:
-            raise ValueError(f"Esta impresión no está disponible en acabado {finish}")
-
-        with self.connection:
-            self.connection.execute(
-                """
-                INSERT INTO inventory(card_id, finish, quantity) VALUES (?, ?, ?)
-                ON CONFLICT(card_id, finish) DO UPDATE SET quantity = quantity + excluded.quantity
-                """,
-                (card_id, finish, quantity),
-            )
-
-    def adjust_card(self, card_id: str, finish: str, change: int):
-        current = self.connection.execute(
-            "SELECT quantity FROM inventory WHERE card_id = ? AND finish = ?",
-            (card_id, finish),
-        ).fetchone()
-        if not current:
+    def append(self, rows):
+        rows = [dict(row) for row in rows]
+        if not rows:
             return
-        updated = current["quantity"] + change
-        with self.connection:
-            if updated <= 0:
-                self.connection.execute(
-                    "DELETE FROM inventory WHERE card_id = ? AND finish = ?",
-                    (card_id, finish),
-                )
-            else:
-                self.connection.execute(
-                    "UPDATE inventory SET quantity = ? WHERE card_id = ? AND finish = ?",
-                    (updated, card_id, finish),
-                )
+        start = len(self.rows)
+        self.beginInsertRows(QModelIndex(), start, start + len(rows) - 1)
+        self.rows.extend(rows)
+        self.endInsertRows()
 
-    def remove_card(self, card_id: str, finish: str):
-        with self.connection:
-            self.connection.execute(
-                "DELETE FROM inventory WHERE card_id = ? AND finish = ?",
-                (card_id, finish),
-            )
+class CardFilterProxy(QSortFilterProxyModel):
 
-    def inventory(self):
-        return self.connection.execute(
-            """
-            SELECT i.card_id, i.finish, i.quantity, c.name, c.set_code, c.set_name,
-                   c.collector_number, c.color_identity,
-                   CASE WHEN i.finish = 'Foil' THEN c.price_foil_usd ELSE c.price_usd END AS unit_price
-            FROM inventory AS i
-            JOIN cards AS c ON c.card_id = i.card_id
-            ORDER BY c.name COLLATE NOCASE, c.set_code, collector_number, i.finish
-            """
-        ).fetchall()
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.criteria = None
 
-    def close(self):
-        self.connection.close()
+    def set_criteria(self, criteria):
+        self.criteria = criteria
+        self.invalidate()
 
+    def filterAcceptsRow(self, source_row, source_parent):
+        if not self.criteria or self.sourceModel() is None:
+            return True
+        row = self.sourceModel().index(source_row, 0, source_parent).data(ROW_ROLE)
+        return bool(row and matches_card(row, self.criteria))
 
-def export_plain_text(rows, output_path: Path):
-    with output_path.open("w", encoding="utf-8", newline="\n") as output_file:
-        for row in rows:
-            output_file.write(
-                f"{row['quantity']} {row['name']}\n"
-            )
+class Events(QObject):
+    finished = Signal(str, object, object)
+    preview = Signal(int, object, object)
+    progress = Signal(object)
+    indexing = Signal(bool)
 
+class TrackerWindow(QMainWindow):
 
-def export_mtga(rows, output_path: Path):
-    grouped = {}
-    for row in rows:
-        key = (row["name"], row["set_code"], row["collector_number"])
-        grouped[key] = grouped.get(key, 0) + row["quantity"]
-
-    with output_path.open("w", encoding="utf-8", newline="\n") as output_file:
-        output_file.write("Deck\n")
-        for (name, set_code, collector_number), quantity in grouped.items():
-            line = f"{quantity} {name}"
-            if set_code and collector_number:
-                line += f" ({set_code}) {collector_number}"
-            output_file.write(line + "\n")
-
-
-class TrackerApp:
-    def __init__(self, root: tk.Tk, database_path: Path = DATABASE_PATH, catalog_dir: Path = CATALOG_DIR):
-        self.root = root
-        self.database_path = database_path
-        self.store = CollectionStore(database_path)
-        self._app_icon = None
-        self._native_icon_handles = []
-        self.catalog_dir = catalog_dir
-        self._catalog_update_running = False
-        self._image_download_running = False
-        self._image_cancel_event = None
-        self._close_requested = False
-        self.ask_missing_catalog_var = tk.BooleanVar(
-            value=self.store.get_preference("ask_missing_catalog")
-        )
-        self.image_mode_var = tk.StringVar(
-            value=self.store.get_preference("image_download_mode", "ask")
-        )
-        self._image_request_id = 0
-        self._preview_photo = None
-        self._preview_canvas_item = None
-        self._inventory_sort_column = "name"
-        self._inventory_sort_reverse = False
-        self._inventory_color_images = {}
-
-        self.status_var = tk.StringVar(value="Listo")
-        self.summary_var = tk.StringVar(value="0 copias | valor estimado: $0.00")
-        self.selection_var = tk.StringVar(value="Selecciona una impresión del catálogo")
-        self.finish_var = tk.StringVar(value="Normal")
-        self.quantity_var = tk.StringVar(value="1")
-
-        self.root.title("MTG Collection Tracker")
-        self._set_app_icon()
-        self.root.geometry("1320x820")
-        self.root.minsize(1040, 680)
-        self._configure_style()
-        self._build_layout()
-        self._sync_catalog()
+    def __init__(self, database_path=DATABASE_PATH, catalog_dir=CATALOG_DIR, image_dir=IMAGE_CACHE_DIR, startup=True):
+        super().__init__()
+        self.database_path = Path(database_path)
+        self.catalog_dir = Path(catalog_dir)
+        self.image_dir = Path(image_dir)
+        self.store = CollectionStore(self.database_path)
+        self.language = self.store.get_preference('language', 'en')
+        if self.language not in {'es', 'en'}:
+            self.language = 'en'
+        set_language(self.language)
+        self.deck_store = DeckStore(self.store)
+        self.thumb_loader = ThumbnailLoader(self.image_dir, self)
+        self.theme = self.store.get_preference('theme', 'dark')
+        if self.theme not in {'dark', 'light'}:
+            self.theme = 'dark'
+        apply_theme(QApplication.instance(), self.theme)
+        try:
+            self.foil_intensity = int(self.store.get_preference('foil_intensity', '55'))
+        except (ValueError, TypeError):
+            self.foil_intensity = 55
+        set_foil_intensity(self.foil_intensity)
+        self.events = Events(self)
+        self.events.finished.connect(self._task_finished, Qt.ConnectionType.QueuedConnection)
+        self.events.preview.connect(self._show_preview, Qt.ConnectionType.QueuedConnection)
+        self.events.progress.connect(self._image_progress, Qt.ConnectionType.QueuedConnection)
+        self.events.indexing.connect(self._indexing, Qt.ConnectionType.QueuedConnection)
+        self.tasks = set()
+        self.closing = False
+        self._scanner = None
+        self._setup_wizard = None
+        self._setup_blur_effect = None
+        self.image_cancel = None
+        self.update_cancel = threading.Event()
+        self._pending_update = None
+        self._update_release = None
+        self._manual_app_update = False
+        self.preview_cancel = threading.Event()
+        self.preview_id = 0
+        self._preview_pixmap = None
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.setInterval(180)
+        self.preview_timer.timeout.connect(self._start_preview)
+        self.pending_preview = None
+        self.setWindowTitle('MTG Card Collection Tracker')
+        if ICON_PATH.is_file():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+        self.resize(1200, 760)
+        self.setMinimumSize(850, 560)
+        self._build_ui()
+        available_languages = self._available_image_languages()
+        for filters in (self.catalog_filters, self.inventory_filters, self.deck_panel.card_filters):
+            filters.set_available_languages(available_languages)
+        self.catalog_filters.languages.changed.connect(self._catalog_languages_changed)
+        translate_tree(self, self.language)
+        self.network_timer = QTimer(self)
+        self.network_timer.setInterval(1000)
+        self.network_timer.timeout.connect(self._refresh_network_status)
+        self.network_timer.start()
+        self._refresh_network_status()
         self.refresh_inventory()
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
-        self.root.after(500, self._startup_catalog_check)
+        self._setup_ui_state()
+        if startup:
+            QTimer.singleShot(0, self._start_after_first_run_check)
 
-    def _set_app_icon(self):
-        try:
-            self._app_icon = tk.PhotoImage(master=self.root, file=str(APP_ICON_PNG_PATH))
-            self.root.iconphoto(True, self._app_icon)
-        except OSError:
-            self._app_icon = None
+    def _build_ui(self):
+        central = QWidget()
+        self.central_widget = central
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(18, 16, 18, 12)
+        layout.setSpacing(12)
+        header = QHBoxLayout()
+        self.logo = QLabel()
+        self.logo.setAccessibleName('MTG Card Collection Tracker')
+        header.addWidget(self.logo)
+        header.addStretch()
+        scan = QPushButton('Scan a card…')
+        scan.clicked.connect(self.open_scanner)
+        header.addWidget(scan)
+        self.import_button = QToolButton()
+        self.import_button.setIconSize(QSize(22, 22))
+        self.import_button.setAccessibleName('Import')
+        self.import_button.setToolTip('Import a collection or deck')
+        self.import_button.clicked.connect(self.import_dialog)
+        header.addWidget(self.import_button)
+        self.export_button = QToolButton()
+        self.export_button.setIconSize(QSize(22, 22))
+        self.export_button.setAccessibleName('Export')
+        self.export_button.setToolTip('Export collection')
+        self.export_button.clicked.connect(self.export_dialog)
+        header.addWidget(self.export_button)
+        self.summary = QLabel()
+        self.summary.setObjectName('summary')
+        header.addWidget(self.summary)
+        self.settings = QToolButton()
+        self.settings.setAccessibleName('Settings')
+        self.settings.setToolTip('Settings')
+        self.settings.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        settings_menu = QMenu(self.settings)
+        settings_menu.addAction(f'Check for app updates · v{VERSION}…', lambda: self.check_app_update(True))
+        settings_menu.addSeparator()
+        self.update_button = settings_menu.addAction('Update catalog', lambda: self.update_catalog(force=True))
+        settings_menu.addSeparator()
+        settings_menu.addSeparator()
+        self.theme_action = settings_menu.addAction('Toggle light / dark theme')
+        self.theme_action.setCheckable(True)
+        self.theme_action.setChecked(self.theme == 'light')
+        self.theme_action.toggled.connect(self._change_theme)
+        settings_menu.addSection('Images')
+        group = QActionGroup(settings_menu)
+        group.setExclusive(True)
+        current = self.store.get_preference('image_download_mode', 'ask')
+        for label, mode in (('Ask on startup', 'ask'), ('Download all automatically', 'all'), ('Only when viewed', 'on_demand')):
+            action = QAction(label, group)
+            action.setCheckable(True)
+            action.setChecked(mode == current)
+            action.triggered.connect(lambda checked=False, m=mode: self._set_image_mode(m))
+            settings_menu.addAction(action)
+        settings_menu.addAction('Download all images…', self.confirm_images)
+        settings_menu.addAction('Bulk download languages…', self._choose_image_languages)
+        settings_menu.addAction('Foil effect intensity…', self._foil_settings)
+        settings_menu.addSeparator()
+        ask_catalog = settings_menu.addAction('Ask if the catalog is missing')
+        ask_catalog.setCheckable(True)
+        ask_catalog.setChecked(self.store.get_preference('ask_missing_catalog'))
+        ask_catalog.toggled.connect(lambda checked: self.store.set_preference('ask_missing_catalog', checked))
+        settings_menu.addSeparator()
+        language_menu = settings_menu.addMenu('Language')
+        language_group = QActionGroup(language_menu)
+        language_group.setExclusive(True)
+        self.language_actions = {}
+        for label, language in (('Spanish', 'es'), ('English', 'en')):
+            action = QAction(label, language_group)
+            action.setCheckable(True)
+            action.setChecked(language == self.language)
+            action.triggered.connect(lambda checked=False, value=language: self._change_language(value))
+            language_menu.addAction(action)
+            self.language_actions[language] = action
+        self.settings.setMenu(settings_menu)
+        self._refresh_icons()
+        header.addWidget(self.settings)
+        layout.addLayout(header)
+        self.network_banner = QFrame()
+        banner_layout = QHBoxLayout(self.network_banner)
+        banner_layout.setContentsMargins(10, 5, 10, 5)
+        message = QLabel('Scryfall is offline. Your collection and saved images are still available.')
+        message.setWordWrap(True)
+        banner_layout.addWidget(message, 1)
+        self.network_retry = QPushButton('Retry connection')
+        self.network_retry.clicked.connect(self._retry_network)
+        banner_layout.addWidget(self.network_retry)
+        layout.addWidget(self.network_banner)
+        self.network_banner.hide()
+        split = self.split = QSplitter(Qt.Orientation.Horizontal)
+        layout.addWidget(split, 1)
+        self.tabs = QTabWidget()
+        split.addWidget(self.tabs)
+        catalog = QWidget()
+        cat_layout = QVBoxLayout(catalog)
+        search = QHBoxLayout()
+        self.catalog_filters = CardFilters('Name, set, or collector number…')
+        self.query, self.color, self.rarity = (self.catalog_filters.query, self.catalog_filters.color, self.catalog_filters.rarity)
+        self.catalog_filters.submitted.connect(self.search_catalog)
+        search.addWidget(self.catalog_filters, 1)
+        button = QPushButton('Search')
+        button.clicked.connect(self.search_catalog)
+        search.addWidget(button)
+        cat_layout.addLayout(search)
+        self.catalog_table, self.catalog_model, self.catalog_proxy = self._table(CATALOG_COLUMNS)
+        cat_layout.addWidget(self.catalog_table, 1)
+        self.catalog_more = QPushButton('Load more printings')
+        self.catalog_more.clicked.connect(self._load_more_catalog)
+        self.catalog_more.hide()
+        cat_layout.addWidget(self.catalog_more)
+        self.catalog_table.selectionModel().currentRowChanged.connect(self._catalog_selected)
+        self.tabs.addTab(catalog, 'Catalog')
+        collection = QWidget()
+        inv_layout = QVBoxLayout(collection)
+        inv_actions = QHBoxLayout()
+        self.inventory_filters = CardFilters('Filter collection…')
+        self.inv_query = self.inventory_filters.query
+        inv_actions.addWidget(self.inventory_filters, 1)
+        self.inventory_actions = QToolButton()
+        self.inventory_actions.setText('Actions')
+        self.inventory_actions.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        inventory_menu = QMenu(self.inventory_actions)
+        for label, callback in (('Add one copy', lambda: self.adjust(1)), ('Remove one copy', lambda: self.adjust(-1)), ('Change finish…', self.change_finish), ('Correct printing…', self.correct_inventory_printing), ('Delete…', self.remove), ('Clear entire collection…', self.clear_inventory)):
+            inventory_menu.addAction(label, callback)
+        self.inventory_actions.setMenu(inventory_menu)
+        inv_actions.addWidget(self.inventory_actions)
+        inv_layout.addLayout(inv_actions)
+        self.inventory_table, self.inventory_model, self.inventory_proxy = self._table(INVENTORY_COLUMNS, filterable=True)
+        inventory_filter = self.inventory_proxy
+        assert isinstance(inventory_filter, CardFilterProxy)
+        self.inventory_filters.changed.connect(lambda: inventory_filter.set_criteria(self.inventory_filters.values()))
+        inventory_filter.set_criteria(self.inventory_filters.values())
+        self.inventory_browser = CardBrowser(self.inventory_table, self.thumb_loader)
+        inv_layout.addWidget(self.inventory_browser, 1)
+        self.inventory_table.selectionModel().currentRowChanged.connect(self._inventory_selected)
+        self._install_card_menu(self.catalog_table, 'catalog')
+        self._install_card_menu(self.inventory_table, 'inventory')
+        self.inventory_browser.grid.context_row.connect(lambda row, point: self._card_menu(row, point, 'inventory'))
+        self.tabs.addTab(collection, 'My collection')
+        self.deck_panel = DeckPanel(self.store, self.thumb_loader)
+        self.deck_panel.preview.connect(self._deck_preview)
+        self.deck_panel.changed.connect(self._decks_changed)
+        self.tabs.addTab(self.deck_panel, 'Decks')
+        preview_sidebar = self.preview_sidebar = QWidget()
+        preview_sidebar.setMinimumWidth(235)
+        preview_sidebar.setMaximumWidth(370)
+        sidebar_layout = self.preview_sidebar_layout = QVBoxLayout(preview_sidebar)
+        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        preview = self.preview_frame = QScrollArea()
+        preview.setObjectName('preview')
+        preview.setWidgetResizable(True)
+        sidebar_layout.addWidget(preview)
+        preview_contents = QWidget()
+        preview_contents.setObjectName('previewContents')
+        preview.setWidget(preview_contents)
+        side = QVBoxLayout(preview_contents)
+        side.addWidget(QLabel('Preview'))
+        self.preview_image = PreviewLabel('Select a card')
+        self.preview_image.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.preview_image.clicked.connect(self.open_card_viewer)
+        self.preview_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_image.setFixedSize(190, 266)
+        self.preview_image.setObjectName('image')
+        side.addWidget(self.preview_image, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.caption = QLabel()
+        self.caption.setWordWrap(True)
+        side.addWidget(self.caption)
+        self.add_box = QWidget()
+        form = QFormLayout(self.add_box)
+        self.finish = QComboBox()
+        self.finish.currentTextChanged.connect(self._catalog_finish_changed)
+        self.quantity = QSpinBox()
+        self.quantity.setRange(1, 9999)
+        form.addRow('Finish', self.finish)
+        form.addRow('Quantity', self.quantity)
+        add = QPushButton('Add to collection')
+        add.clicked.connect(self.add_selected)
+        form.addRow(add)
+        side.addWidget(self.add_box)
+        side.addStretch()
+        split.addWidget(preview_sidebar)
+        split.setStretchFactor(0, 1)
+        split.setSizes([900, 260])
+        self.tabs.currentChanged.connect(self._tab_changed)
+        footer = QHBoxLayout()
+        self.status = QLabel('Ready')
+        self.status.setWordWrap(True)
+        footer.addWidget(self.status, 1)
+        self.download_indicator = DownloadIndicator(self)
+        layout.addWidget(self.download_indicator)
+        self.cancel_button = QPushButton('Cancel download')
+        self.cancel_button.clicked.connect(self.cancel_images)
+        self.cancel_button.hide()
+        footer.addWidget(self.cancel_button)
+        self.update_cancel_button = QPushButton('Cancel update')
+        self.update_cancel_button.clicked.connect(self.update_cancel.set)
+        self.update_cancel_button.hide()
+        footer.addWidget(self.update_cancel_button)
+        layout.addLayout(footer)
 
-        if os.name == "nt" and APP_ICON_ICO_PATH.is_file():
-            try:
-                self.root.iconbitmap(str(APP_ICON_ICO_PATH))
-                import ctypes
+    def _change_language(self, language):
+        self.language = 'en' if language == 'en' else 'es'
+        self.store.set_preference('language', self.language)
+        set_language(self.language)
+        translate_tree(self, self.language)
+        self.catalog_model.retranslate()
+        self.inventory_model.retranslate()
+        for code, action in self.language_actions.items():
+            action.setChecked(code == self.language)
+        for header in self._headers().values():
+            header.viewport().update()
+        self.refresh_inventory()
+        self.deck_panel.refresh_overview()
+        if self.deck_panel.current_id is not None:
+            self.deck_panel.refresh_detail()
+        translate_tree(self, self.language)
 
-                user32 = ctypes.windll.user32
-                user32.LoadImageW.restype = ctypes.c_void_p
-                user32.LoadImageW.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.c_wchar_p,
-                    ctypes.c_uint,
-                    ctypes.c_int,
-                    ctypes.c_int,
-                    ctypes.c_uint,
-                ]
-                user32.SendMessageW.restype = ctypes.c_ssize_t
-                user32.SendMessageW.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.c_uint,
-                    ctypes.c_size_t,
-                    ctypes.c_ssize_t,
-                ]
-                self.root.update_idletasks()
-                window_handle = self.root.winfo_id()
-                for size, icon_type in ((16, 0), (32, 1)):
-                    icon_handle = user32.LoadImageW(
-                        None,
-                        str(APP_ICON_ICO_PATH),
-                        1,
-                        size,
-                        size,
-                        0x10,
-                    )
-                    if not icon_handle:
-                        raise ctypes.WinError(ctypes.get_last_error())
-                    user32.SendMessageW(window_handle, 0x0080, icon_type, icon_handle)
-                    self._native_icon_handles.append(icon_handle)
-            except (OSError, tk.TclError):
-                pass
+    def _table(self, columns, filterable=False):
+        source = CardTableModel(columns, self)
+        proxy = CardFilterProxy(self) if filterable else QSortFilterProxyModel(self)
+        proxy.setSourceModel(source)
+        proxy.setSortRole(SORT_ROLE)
+        proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        table = QTableView()
+        table.setModel(proxy)
+        table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.setSortingEnabled(True)
+        table.verticalHeader().hide()
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        header.setSectionsMovable(True)
+        header.setMinimumSectionSize(48)
+        header.setDefaultSectionSize(105)
+        for column, (key, _title) in enumerate(columns):
+            table.setColumnWidth(column, 300 if key in {'name', 'display_name'} else 88 if key == 'color_identity' else 105)
+        for column, (key, _title) in enumerate(columns):
+            if key == 'color_identity':
+                table.setItemDelegateForColumn(column, ColorDelegate(table))
+        return (table, source, proxy)
 
-    def _configure_style(self):
-        style = ttk.Style(self.root)
-        if "clam" in style.theme_names():
-            style.theme_use("clam")
-        self.root.configure(background="#edf2f0")
-        style.configure("TFrame", background="#edf2f0")
-        style.configure("TLabel", background="#edf2f0", foreground="#243a39")
-        style.configure("HeaderBar.TFrame", background="#183b3a")
-        style.configure("Header.TLabel", font=("Segoe UI", 18, "bold"), foreground="#f7faf8", background="#183b3a")
-        style.configure("Summary.TLabel", foreground="#d7e5df", background="#183b3a", font=("Segoe UI", 9, "bold"))
-        style.configure("Subhead.TLabel", font=("Segoe UI", 11, "bold"), foreground="#314b5d")
-        style.configure("Preview.TLabel", background="#ffffff", foreground="#687875", padding=8)
-        style.configure("Treeview", rowheight=27, font=("Segoe UI", 9), background="#ffffff", fieldbackground="#ffffff")
-        style.map("Treeview", background=[("selected", "#b7d6ca")], foreground=[("selected", "#132e2b")])
-        style.configure("Inventory.Treeview", rowheight=32, font=("Segoe UI Emoji", 12), background="#ffffff", fieldbackground="#ffffff")
-        style.map("Inventory.Treeview", background=[("selected", "#b7d6ca")], foreground=[("selected", "#132e2b")])
-        style.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"), background="#dce7e2", foreground="#233f3a")
-        style.configure("TButton", padding=(10, 6), font=("Segoe UI", 9))
-        style.configure("TEntry", fieldbackground="#ffffff", foreground="#1f3231")
-        style.configure("TCombobox", fieldbackground="#ffffff", foreground="#1f3231")
-        style.configure("TSpinbox", fieldbackground="#ffffff", foreground="#1f3231")
-        style.configure("Horizontal.TProgressbar", troughcolor="#d8e2dd", background="#2f7668")
-
-    def _build_layout(self):
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(1, weight=1)
-        header = ttk.Frame(self.root, padding=(18, 14, 18, 10), style="HeaderBar.TFrame")
-        header.grid(row=0, column=0, sticky="ew")
-        header.columnconfigure(0, weight=1)
-        ttk.Label(header, text="MTG Collection Tracker", style="Header.TLabel").grid(
-            row=0, column=0, sticky="w"
-        )
-        ttk.Label(header, textvariable=self.summary_var, style="Summary.TLabel").grid(row=0, column=1, padx=14)
-        self.update_button = ttk.Button(
-            header, text="Actualizar catálogo", command=lambda: self._start_catalog_update(force=True)
-        )
-        self.update_button.grid(row=0, column=2, padx=4)
-        export_menu = tk.Menu(self.root, tearoff=False)
-        export_menu.add_command(label="Texto plano (.txt)", command=self._export_plain)
-        export_menu.add_command(label="MTG Arena (.txt)", command=self._export_mtga)
-        export_button = ttk.Menubutton(header, text="Exportar", direction="below")
-        export_button["menu"] = export_menu
-        export_button.grid(row=0, column=3, padx=4)
-        import_button = ttk.Button(header, text="Importar", command=self._open_import_dialog)
-        import_button.grid(row=0, column=4, padx=4)
-
-        settings_menu = tk.Menu(self.root, tearoff=False)
-        settings_menu.add_checkbutton(
-            label="Preguntar si falta catálogo",
-            variable=self.ask_missing_catalog_var,
-            command=lambda: self.store.set_preference(
-                "ask_missing_catalog", self.ask_missing_catalog_var.get()
-            ),
-        )
-        settings_menu.add_separator()
-        settings_menu.add_radiobutton(
-            label="Preguntar al iniciar",
-            variable=self.image_mode_var,
-            value="ask",
-            command=lambda: self._set_image_mode("ask"),
-        )
-        settings_menu.add_radiobutton(
-            label="Descarga completa automática",
-            variable=self.image_mode_var,
-            value="all",
-            command=lambda: self._set_image_mode("all"),
-        )
-        settings_menu.add_radiobutton(
-            label="Solo al mostrar cada carta",
-            variable=self.image_mode_var,
-            value="on_demand",
-            command=lambda: self._set_image_mode("on_demand"),
-        )
-        settings_menu.add_separator()
-        settings_menu.add_command(label="Descargar todas ahora…", command=self._confirm_image_download)
-        settings_button = ttk.Menubutton(header, text="Configuración", direction="below")
-        settings_button["menu"] = settings_menu
-        settings_button.grid(row=0, column=5, padx=(4, 0))
-
-        body = ttk.Frame(self.root, padding=(18, 0, 18, 12))
-        body.grid(row=1, column=0, sticky="nsew")
-        body.columnconfigure(0, weight=1)
-        body.rowconfigure(2, weight=1)
-        body.rowconfigure(5, weight=2)
-
-        ttk.Label(body, text="Buscar en el catálogo", style="Subhead.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(2, 7)
-        )
-        search_bar = ttk.Frame(body)
-        search_bar.grid(row=1, column=0, sticky="ew", pady=(0, 7))
-        search_bar.columnconfigure(0, weight=1)
-        self.search_var = tk.StringVar()
-        search_entry = ttk.Entry(search_bar, textvariable=self.search_var)
-        search_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
-        search_entry.bind("<Return>", lambda _event: self.search_catalog())
-        ttk.Button(search_bar, text="Buscar", command=self.search_catalog).grid(row=0, column=1)
-
-        search_area = ttk.Frame(body)
-        search_area.grid(row=2, column=0, sticky="nsew")
-        search_area.columnconfigure(0, weight=1)
-        search_area.columnconfigure(1, weight=0, minsize=250)
-        search_area.rowconfigure(0, weight=1)
-        result_frame, self.results_tree = self._make_tree(
-            search_area,
-            0,
-            (
-                ("name", "Carta", 290),
-                ("set", "Set", 75),
-                ("number", "N.º", 65),
-                ("rarity", "Rareza", 85),
-                ("finishes", "Acabados", 110),
-                ("price", "Precio", 75),
-            ),
-            height=8,
-        )
-        result_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
-        preview = ttk.Frame(search_area, padding=(8, 0, 0, 0))
-        preview.grid(row=0, column=1, sticky="nsew")
-        preview.columnconfigure(0, weight=1)
-        preview.rowconfigure(1, weight=1)
-        ttk.Label(preview, text="Vista previa", style="Subhead.TLabel").grid(row=0, column=0, pady=(0, 6))
-        self.preview_canvas = tk.Canvas(
-            preview,
-            width=260,
-            height=360,
-            background="#ffffff",
-            highlightthickness=1,
-            highlightbackground="#dce7e2",
-            borderwidth=0,
-        )
-        self.preview_canvas.grid(row=1, column=0, sticky="nsew")
-        self._preview_canvas_item = self.preview_canvas.create_text(
-            130, 180, text="Selecciona una carta", width=230, fill="#687875"
-        )
-        self.preview_canvas.bind("<Configure>", lambda _event: self._center_preview_content())
-        caption_frame = ttk.Frame(preview, height=60)
-        caption_frame.grid(row=2, column=0, sticky="ew", pady=(6, 0))
-        caption_frame.grid_propagate(False)
-        caption_frame.columnconfigure(0, weight=1)
-        caption_frame.rowconfigure(0, weight=1)
-        self.preview_caption = ttk.Label(caption_frame, text="", anchor="center", wraplength=250)
-        self.preview_caption.grid(row=0, column=0, sticky="nsew")
-        self.results_tree.bind("<<TreeviewSelect>>", self._select_catalog_card)
-
-        add_bar = ttk.Frame(body, padding=(0, 8, 0, 12))
-        add_bar.grid(row=3, column=0, sticky="ew")
-        add_bar.columnconfigure(0, weight=1)
-        ttk.Label(add_bar, textvariable=self.selection_var).grid(row=0, column=0, sticky="w")
-        ttk.Label(add_bar, text="Acabado").grid(row=0, column=1, padx=(10, 4))
-        self.finish_combo = ttk.Combobox(
-            add_bar, textvariable=self.finish_var, values=("Normal", "Foil"), width=10, state="readonly"
-        )
-        self.finish_combo.grid(row=0, column=2)
-        ttk.Label(add_bar, text="Cantidad").grid(row=0, column=3, padx=(10, 4))
-        ttk.Spinbox(add_bar, from_=1, to=9999, textvariable=self.quantity_var, width=6).grid(row=0, column=4)
-        ttk.Button(add_bar, text="Añadir a colección", command=self.add_selected_card).grid(
-            row=0, column=5, padx=(10, 0)
-        )
-
-        inventory_header = ttk.Frame(body)
-        inventory_header.grid(row=4, column=0, sticky="ew", pady=(0, 7))
-        inventory_header.columnconfigure(0, weight=1)
-        ttk.Label(inventory_header, text="Mi colección", style="Subhead.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Button(inventory_header, text="Quitar 1", command=lambda: self.adjust_selected(-1)).grid(
-            row=0, column=1, padx=4
-        )
-        ttk.Button(inventory_header, text="Agregar 1", command=lambda: self.adjust_selected(1)).grid(
-                    row=0, column=2, padx=4
-                )
-        ttk.Button(inventory_header, text="Eliminar línea", command=self.remove_selected).grid(row=0, column=3)
-
-        inventory_frame, self.inventory_tree = self._make_tree(
-            body,
-            5,
-            (
-                ("name", "Carta", 310),
-                ("set", "Set", 90),
-                ("number", "N.º", 75),
-                ("finish", "Acabado", 90),
-                ("quantity", "Copias", 70),
-                ("unit", "Unitario", 90),
-                ("total", "Subtotal", 100),
-            ),
-            height=12,
-        )
-        inventory_frame.grid(row=5, column=0, sticky="nsew")
-        self.inventory_tree.configure(style="Inventory.Treeview")
-        self.inventory_tree.configure(show=("tree", "headings"))
-        for column in ("name", "set", "number", "finish", "quantity", "unit", "total"):
-            self.inventory_tree.heading(
-                column,
-                command=lambda column=column: self._sort_inventory(column),
-            )
-        self.inventory_tree.heading(
-            "#0",
-            text="Colores",
-            anchor="center",
-            command=lambda: self._sort_inventory("colors"),
-        )
-        self.inventory_tree.column("#0", width=92, minwidth=92, stretch=False, anchor="center")
-        self.inventory_tree.bind("<<TreeviewSelect>>", self._select_inventory_card)
-
-        footer = ttk.Frame(self.root, padding=(18, 5, 18, 8))
-        footer.grid(row=2, column=0, sticky="ew")
-        footer.columnconfigure(0, weight=1)
-        ttk.Label(footer, textvariable=self.status_var, anchor="w").grid(row=0, column=0, sticky="ew")
-        self.image_progress = ttk.Progressbar(footer, length=190, mode="determinate", maximum=100)
-        self.image_progress.grid(row=0, column=1, padx=(10, 6))
-        self.image_progress.grid_remove()
-        self.cancel_images_button = ttk.Button(footer, text="Cancelar", command=self._cancel_image_download)
-        self.cancel_images_button.grid(row=0, column=2)
-        self.cancel_images_button.grid_remove()
-
-    def _make_tree(self, parent, row, columns, height):
-        frame = ttk.Frame(parent)
-        frame.rowconfigure(0, weight=1)
-        frame.columnconfigure(0, weight=1)
-        tree = ttk.Treeview(
-            frame,
-            columns=tuple(column[0] for column in columns),
-            show="headings",
-            height=height,
-            selectmode="browse",
-        )
-        for column, title, width in columns:
-            tree.heading(column, text=title)
-            tree.column(column, width=width, minwidth=55, stretch=column == "name", anchor="w")
-        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        scrollbar.grid(row=0, column=1, sticky="ns")
-        tree.grid(row=0, column=0, sticky="nsew")
-        return frame, tree
-
-    def _sync_catalog(self):
-        catalog_files = list(self.catalog_dir.glob("mtg_card_data_*.csv"))
-        if not catalog_files:
-            self.status_var.set("No hay catálogo. Cierra y vuelve a abrir para descargarlo primero.")
+    def open_scanner(self):
+        if self._scanner is not None:
+            self._show_scanner()
             return
-        catalog_path = max(catalog_files, key=lambda path: path.stat().st_mtime_ns)
-        self.status_var.set(f"Preparando catálogo: {catalog_path.name}")
-        self.root.update_idletasks()
-        try:
-            count = self.store.sync_catalog(catalog_path)
-        except (OSError, sqlite3.Error, ValueError) as error:
-            messagebox.showerror("Error de catálogo", str(error), parent=self.root)
-            self.status_var.set("No se pudo preparar el catálogo")
+        signature = self._image_download_signature()
+        if signature and self.store.get_preference('images_complete_catalog', '') == signature:
+            self._show_scanner()
             return
-        if count:
-            self.status_var.set(f"Catálogo listo: {count:,} impresiones importadas")
+        self._request_image_estimate('scanner_estimate')
+
+    def _show_scanner(self):
+        if self._scanner is None:
+            from scanner_ui import ScannerDialog
+            scanner = ScannerDialog(self.store, self.database_path, self.image_dir, self)
+            self._scanner = scanner
+            scanner.inventory_changed.connect(self.refresh_inventory)
+
+            def finished(_result):
+                self._scanner = None
+                scanner.deleteLater()
+            scanner.finished.connect(finished)
+        self._scanner.show()
+        self._scanner.raise_()
+        self._scanner.activateWindow()
+
+    def _headers(self):
+        return {'catalog': self.catalog_table.horizontalHeader(), 'inventory': self.inventory_table.horizontalHeader(), 'decks': self.deck_panel.deck_list.header(), 'deck_cards': self.deck_panel.card_list.header()}
+
+    def _setup_ui_state(self):
+        self._state_timer = QTimer(self)
+        self._state_timer.setSingleShot(True)
+        self._state_timer.setInterval(500)
+        self._state_timer.timeout.connect(self._save_ui_state)
+        self._alignment_timer = QTimer(self)
+        self._alignment_timer.setSingleShot(True)
+        self._alignment_timer.timeout.connect(self._align_preview)
+        self.preview_sidebar.installEventFilter(self)
+        self.tabs.installEventFilter(self)
+        self._restore_ui_state()
+        for header in self._headers().values():
+            header.setStretchLastSection(True)
+        self.inventory_browser.set_theme(self.theme)
+        self.deck_panel.set_theme(self.theme)
+        self.catalog_filters.set_theme(self.theme)
+        self.inventory_filters.set_theme(self.theme)
+        for filters in (self.catalog_filters, self.inventory_filters, self.deck_panel.card_filters):
+            filters.changed.connect(self._queue_state_save)
+        self.deck_panel.deck_query.textChanged.connect(self._queue_state_save)
+        for stack in (self.inventory_browser.stack, self.deck_panel.stack, self.deck_panel.overview_stack, self.deck_panel.detail_stack):
+            stack.currentChanged.connect(self._view_changed)
+        self.tabs.currentChanged.connect(self._view_changed)
+        self.split.splitterMoved.connect(self._view_changed)
+        for header in self._headers().values():
+            header.setSectionsMovable(True)
+            header.sectionResized.connect(self._queue_state_save)
+            header.sectionMoved.connect(self._queue_state_save)
+            header.sortIndicatorChanged.connect(self._queue_state_save)
+            header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            header.customContextMenuRequested.connect(lambda point, h=header: self._column_menu(h, point))
+        self._schedule_alignment()
+
+    def _column_menu(self, header, point):
+        menu = QMenu(self)
+        model = header.model()
+        if model is None:
+            return
+        visible = sum((not header.isSectionHidden(i) for i in range(header.count())))
+        for column in range(header.count()):
+            title = model.headerData(column, header.orientation(), Qt.ItemDataRole.DisplayRole)
+            action = menu.addAction(str(title or f'Columna {column + 1}'))
+            action.setCheckable(True)
+            shown = not header.isSectionHidden(column)
+            action.setChecked(shown)
+            action.setEnabled(not shown or visible > 1)
+            action.toggled.connect(lambda checked, c=column: self._set_column_visible(header, c, checked))
+        translate_tree(menu, self.language)
+        menu.exec(header.mapToGlobal(point))
+
+    def _set_column_visible(self, header, column, visible):
+        header.setSectionHidden(column, not visible)
+        self._queue_state_save()
+
+    def _restore_ui_state(self):
+        try:
+            raw = self.store.get_preference('ui_state', '')
+            state = json.loads(raw) if raw else {}
+            if not isinstance(state, dict):
+                return
+            if state.get('geometry'):
+                self.restoreGeometry(decode_state(state['geometry']))
+            if state.get('splitter'):
+                self.split.restoreState(decode_state(state['splitter']))
+            for key, header in self._headers().items():
+                if state.get('headers', {}).get(key):
+                    header.restoreState(decode_state(state['headers'][key]))
+            for key, filters in (('catalog', self.catalog_filters), ('inventory', self.inventory_filters), ('deck_cards', self.deck_panel.card_filters)):
+                values = state.get('filters', {}).get(key)
+                if isinstance(values, dict):
+                    filters.restore(values)
+            self.deck_panel.deck_query.setText(str(state.get('deck_query', '')))
+            self.inventory_browser.set_mode(bool(state.get('inventory_grid', False)))
+            self.deck_panel._overview_mode(bool(state.get('decks_grid', False)))
+            self.deck_panel._detail_mode(bool(state.get('deck_grid', False)))
+            deck_id = state.get('deck_id')
+            if isinstance(deck_id, int) and self.deck_store.deck(deck_id):
+                self.deck_panel.current_id = deck_id
+                self.deck_panel.stack.setCurrentIndex(1)
+                self.deck_panel.refresh_detail()
+            self.tabs.setCurrentIndex(max(0, min(2, int(state.get('tab', 0)))))
+            catalog_filter_values = self.catalog_filters.values()
+            if any((value for key, value in catalog_filter_values.items() if key != 'languages')) or catalog_filter_values['languages'] is not None:
+                self.search_catalog()
+        except (ValueError, TypeError, AttributeError, UnicodeError):
+            return
+
+    def _queue_state_save(self, *_args):
+        if hasattr(self, '_state_timer') and (not self.closing):
+            self._state_timer.start()
+
+    def _save_ui_state(self):
+        if not hasattr(self, '_state_timer'):
+            return
+        self._state_timer.stop()
+        state = {'geometry': encode_state(self.saveGeometry()), 'splitter': encode_state(self.split.saveState()), 'headers': {key: encode_state(header.saveState()) for key, header in self._headers().items()}, 'filters': {'catalog': self.catalog_filters.values(), 'inventory': self.inventory_filters.values(), 'deck_cards': self.deck_panel.card_filters.values()}, 'deck_query': self.deck_panel.deck_query.text(), 'inventory_grid': self.inventory_browser.stack.currentIndex() == 1, 'decks_grid': self.deck_panel.overview_stack.currentIndex() == 1, 'deck_grid': self.deck_panel.detail_stack.currentIndex() == 1, 'deck_id': self.deck_panel.current_id, 'tab': self.tabs.currentIndex()}
+        self.store.set_preference('ui_state', json.dumps(state, ensure_ascii=False))
+
+    def _view_changed(self, *_args):
+        self._schedule_alignment()
+        self._queue_state_save()
+
+    def _schedule_alignment(self):
+        if hasattr(self, '_alignment_timer') and (not self.closing):
+            self._alignment_timer.start(0)
+
+    def _left_frame_geometry(self):
+        """Return the visible tab pane border, excluding the tab bar."""
+        option = QStyleOptionTabWidgetFrame()
+        self.tabs.initStyleOption(option)
+        rect = self.tabs.style().subElementRect(QStyle.SubElement.SE_TabWidgetTabPane, option, self.tabs)
+        return QRect(self.tabs.mapToGlobal(rect.topLeft()), rect.size())
+
+    def _align_preview(self):
+        if not self.tabs.isVisible() or not self.preview_sidebar.isVisible():
+            return
+        frame = self._left_frame_geometry()
+        top = max(0, self.preview_sidebar.mapFromGlobal(frame.topLeft()).y())
+        bottom = max(0, self.preview_sidebar.height() - top - frame.height())
+        margins = self.preview_sidebar_layout.contentsMargins()
+        if margins.top() != top or margins.bottom() != bottom:
+            self.preview_sidebar_layout.setContentsMargins(0, top, 0, bottom)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.LayoutRequest):
+            self._schedule_alignment()
+        return super().eventFilter(watched, event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_alignment()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self._queue_state_save()
+
+    def _refresh_icons(self):
+        self.logo.setPixmap(mono_icon('logo', self.theme).pixmap(QSize(40, 40)))
+        self.import_button.setIcon(mono_icon('import', self.theme))
+        self.export_button.setIcon(mono_icon('export', self.theme))
+        self.settings.setIcon(mono_icon('settings', self.theme))
+        self.settings.setIconSize(QSize(26, 26))
+        self.theme_action.setIcon(mono_icon('theme', self.theme))
+
+    def _change_theme(self, light):
+        self.theme = 'light' if light else 'dark'
+        self.store.set_preference('theme', self.theme)
+        apply_theme(QApplication.instance(), self.theme)
+        self._refresh_icons()
+        self.inventory_browser.set_theme(self.theme)
+        self.deck_panel.set_theme(self.theme)
+        self.catalog_filters.set_theme(self.theme)
+        self.inventory_filters.set_theme(self.theme)
+
+    def _foil_settings(self):
+        value, ok = QInputDialog.getInt(self, tr('Foil brightness'), tr('Intensity (0–100)'), self.foil_intensity, 0, 100)
+        if ok:
+            self.foil_intensity = value
+            self.store.set_preference('foil_intensity', str(value))
+            set_foil_intensity(value)
+            for grid in self.findChildren(ImageGrid):
+                grid.viewport().update()
+
+    def open_card_viewer(self):
+        if self.tabs.currentIndex() == 2:
+            row = self.deck_panel.current_row
         else:
-            self.status_var.set("Catálogo listo")
+            table = self.catalog_table if self.tabs.currentIndex() == 0 else self.inventory_table
+            row = self._row(table.currentIndex())
+        if not row:
+            return
+        finish = row.get('finish') or (self.finish.currentText() if self.tabs.currentIndex() == 0 else '')
+        viewer = CardViewer(self, row['card_id'], self.image_dir, self._preview_pixmap, foil=finish == 'Foil', double_faced=' // ' in str(row.get('name') or ''))
+        self._viewer = viewer
+        viewer.finished.connect(lambda _result: setattr(self, '_viewer', None))
+        viewer.showFullScreen()
 
-    def _startup_catalog_check(self):
-        catalog_files = list(self.catalog_dir.glob("mtg_card_data_*.csv"))
-        if not catalog_files:
-            if self.ask_missing_catalog_var.get():
-                self._ask_download(
-                    "catalog",
-                    "Falta el catálogo",
-                    "No hay catálogo de cartas en este equipo. ¿Quieres descargarlo ahora?",
-                    lambda: self._start_catalog_update(force=True, check_images=True),
-                )
+    @staticmethod
+    def _row(index):
+        return index.data(ROW_ROLE) if index.isValid() else None
+
+    def search_catalog(self):
+        filters = self.catalog_filters.values()
+        query, color, rarity = (filters['query'], filters['color'], filters['rarity'])
+        if not any((value for key, value in filters.items() if key != 'languages')) and filters['languages'] is None:
+            self._catalog_search = None
+            self.catalog_model.replace([])
+            self.catalog_more.hide()
+            set_widget_text(self.status, 'Enter a search or choose a filter.')
+            return
+        self._catalog_search = filters
+        rows = self.store.search_cards(query, color=color, rarity=rarity, edition=filters['edition'], finish=filters['finish'], usage=filters['usage'], limit=500, offset=0, languages=filters['languages'])
+        self.catalog_model.replace(self._with_deck_usage(rows))
+        self.catalog_more.setVisible(len(rows) == 500)
+        set_widget_text(self.status, f'{len(rows)} printings loaded' + (' · more available' if len(rows) == 500 else ''))
+        if rows:
+            self.catalog_table.selectRow(0)
+
+    def _catalog_languages_changed(self, _languages):
+        if getattr(self, '_catalog_search', None) is not None:
+            self.search_catalog()
+
+    def _load_more_catalog(self):
+        filters = getattr(self, '_catalog_search', None)
+        if not filters:
+            return
+        rows = self.store.search_cards(filters['query'], color=filters['color'], rarity=filters['rarity'], edition=filters['edition'], finish=filters['finish'], usage=filters['usage'], limit=500, offset=len(self.catalog_model.rows), languages=filters['languages'])
+        self.catalog_model.append(self._with_deck_usage(rows))
+        self.catalog_more.setVisible(len(rows) == 500)
+        count = len(self.catalog_model.rows)
+        set_widget_text(self.status, f'{count} printings loaded' + (' · more available' if len(rows) == 500 else ''))
+
+    def refresh_inventory(self):
+        if self.deck_store.reconcile():
+            self.catalog_model.replace(self._with_deck_usage(self.catalog_model.rows))
+            if self.deck_panel.current_id is None:
+                self.deck_panel.refresh_overview()
             else:
-                self.status_var.set("No hay catálogo. Activa el aviso en Configuración o actualízalo manualmente.")
+                self.deck_panel.refresh_detail()
+        selected = self._row(self.inventory_table.currentIndex())
+        selected_key = (selected['card_id'], selected['finish']) if selected else None
+        rows = self._with_deck_usage(self.store.inventory())
+        copies = 0
+        total = 0.0
+        missing = 0
+        for row in rows:
+            copies += row['quantity']
+            row['total'] = None if row['unit_price'] is None else row['unit_price'] * row['quantity']
+            if row['total'] is None:
+                missing += row['quantity']
+            else:
+                total += row['total']
+        self.inventory_model.replace(rows)
+        if selected_key:
+            proxy = self.inventory_proxy
+            for i, row in enumerate(self.inventory_model.rows):
+                if (row['card_id'], row['finish']) == selected_key:
+                    index = proxy.mapFromSource(self.inventory_model.index(i, 0))
+                    if index.isValid():
+                        self.inventory_table.setCurrentIndex(index)
+                        self.inventory_table.selectRow(index.row())
+                    break
+        set_widget_text(self.summary, f'{copies:,} copies  ·  ${total:,.2f}' + (f'  ·  {missing} without a price' if missing else ''))
+
+    def _with_deck_usage(self, rows):
+        usage = self.deck_store.usage()
+        result = []
+        for source in rows:
+            row = dict(source)
+            finishes = (row['finish'],) if 'finish' in row else ('Normal', 'Foil')
+            entries = [entry for finish in finishes for entry in usage.get((row['card_id'], finish), [])]
+            row['in_deck'] = bool(entries)
+            if 'quantity' in row:
+                row['free_quantity'] = max(0, row['quantity'] - sum((q for _name, q, proxy in entries if not proxy)))
+            row['deck_usage'] = ', '.join((f'{name} ×{qty}' + (' (proxy)' if proxy else '') for name, qty, proxy in entries)) or '—'
+            result.append(row)
+        return result
+
+    def _install_card_menu(self, table, source):
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+
+        def show(point):
+            index = table.indexAt(point)
+            if not index.isValid():
+                return
+            table.setCurrentIndex(index)
+            table.selectRow(index.row())
+            self._card_menu(self._row(index), table.viewport().mapToGlobal(point), source)
+        table.customContextMenuRequested.connect(show)
+
+    def _card_menu(self, row, point, source):
+        if not row:
             return
-        self._start_catalog_update(force=False, check_images=True)
+        menu = QMenu(self)
+        menu.addAction('View card full size', self.open_card_viewer)
+        if source == 'inventory':
+            menu.addAction('Add one copy', lambda: self.adjust(1))
+            menu.addAction('Remove one copy', lambda: self.adjust(-1))
+            menu.addAction('Change finish…', self.change_finish)
+            menu.addAction('Correct printing…', self.correct_inventory_printing)
+            menu.addAction('Add to a deck…', lambda: self.deck_panel.add_from_card(row))
+            menu.addSeparator()
+            menu.addAction('Delete…', self.remove)
+        else:
+            menu.addAction('Add to collection', self.add_selected)
+            menu.addAction('Add to a deck…', lambda: self.deck_panel.add_from_card(row))
+        translate_tree(menu, self.language)
+        menu.exec(point)
 
-    def _ask_download(self, kind: str, title: str, text: str, on_yes):
-        preference_key = f"ask_missing_{kind}"
-        dialog = tk.Toplevel(self.root)
-        dialog.title(title)
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        dialog.grab_set()
-        content = ttk.Frame(dialog, padding=18)
-        content.grid(sticky="nsew")
-        ttk.Label(content, text=text, wraplength=390, justify="left").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 14)
-        )
-        dont_ask_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(content, text="No volver a mostrar", variable=dont_ask_var).grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(0, 14)
-        )
+    def _decks_changed(self):
+        self.refresh_inventory()
+        self.catalog_model.replace(self._with_deck_usage(self.catalog_model.rows))
 
-        def finish(accepted: bool):
-            if dont_ask_var.get():
-                self.store.set_preference(preference_key, False)
-                self.ask_missing_catalog_var.set(False)
-            dialog.grab_release()
-            dialog.destroy()
-            if accepted:
-                on_yes()
+    def _deck_preview(self, row):
+        if self.tabs.currentIndex() == 2:
+            if row:
+                self._queue_preview(row)
+            else:
+                self._clear_preview()
 
-        ttk.Button(content, text="Ahora no", command=lambda: finish(False)).grid(row=2, column=0, sticky="e")
-        ttk.Button(content, text="Descargar", command=lambda: finish(True)).grid(
-            row=2, column=1, sticky="e", padx=(8, 0)
-        )
-        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(False))
-        dialog.bind("<Escape>", lambda _event: finish(False))
-        dialog.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_height()) // 2
-        dialog.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-
-    def _start_catalog_update(self, force: bool = False, check_images: bool = False):
-        if self._catalog_update_running:
+    def _catalog_selected(self, current, _previous):
+        if self.tabs.currentIndex() != 0:
             return
-        self._catalog_update_running = True
-        self.update_button.configure(state="disabled")
-        self.status_var.set("Comprobando actualizaciones de Scryfall…")
-        threading.Thread(
-            target=self._catalog_update_worker,
-            args=(force, check_images),
-            daemon=True,
-        ).start()
+        row = self._row(current)
+        if row:
+            self.finish.clear()
+            if row['nonfoil_available']:
+                self.finish.addItem('Normal')
+            if row['foil_available']:
+                self.finish.addItem('Foil')
+            self.quantity.setValue(1)
+            self._queue_preview(dict(row, finish=self.finish.currentText()))
 
-    def _catalog_update_worker(self, force: bool, check_images: bool):
-        try:
-            from main import update_catalog
+    def _catalog_finish_changed(self, finish):
+        if self.tabs.currentIndex() == 0 and self.catalog_table.currentIndex().isValid():
+            row = self._row(self.catalog_table.currentIndex())
+            if row:
+                self._queue_preview(dict(row, finish=finish))
 
-            path, card_count, updated = update_catalog(force=force, output_dir=self.catalog_dir)
-            indexed_count = 0
-            if updated:
-                index_store = CollectionStore(self.database_path)
+    def _inventory_selected(self, current, _previous):
+        if self.tabs.currentIndex() == 1 and (row := self._row(current)):
+            self._queue_preview(row)
+
+    def _tab_changed(self, index):
+        self.add_box.setVisible(index == 0)
+        if index == 2:
+            if self.deck_panel.current_id is None:
+                self.deck_panel.refresh_overview()
+            else:
+                self.deck_panel.refresh_detail()
+                self.deck_panel.fetch()
+            row = self.deck_panel.current_row
+            if row:
+                self._queue_preview(row)
+                return
+            self._clear_preview()
+            return
+        table = self.catalog_table if index == 0 else self.inventory_table
+        row = self._row(table.currentIndex())
+        if row:
+            if index == 0:
+                self._catalog_selected(table.currentIndex(), QModelIndex())
+            else:
+                self._queue_preview(row)
+        else:
+            self._clear_preview()
+
+    def _clear_preview(self):
+        self.preview_cancel.set()
+        self.preview_timer.stop()
+        self.preview_id += 1
+        self._preview_pixmap = None
+        self.preview_image.set_foil(False)
+        set_widget_text(self.preview_image, 'Select a card')
+        self.caption.clear()
+
+    def _queue_preview(self, row):
+        self.preview_cancel.set()
+        self.preview_cancel = threading.Event()
+        self.preview_id += 1
+        self._preview_pixmap = None
+        self.preview_image.set_foil(row.get('finish') == 'Foil')
+        self.pending_preview = (self.preview_id, row['card_id'], self.preview_cancel)
+        set_widget_text(self.preview_image, 'Loading image…')
+        lines = [f'{row.get('display_name') or row['name']} · {row['set_code']} {row['collector_number']}']
+        if row.get('rarity'):
+            lines.append(f'{tr('Rarity')} · {tr(row['rarity'])}')
+        if row.get('finish'):
+            lines.append(f'Finish · {row['finish']}')
+        owned = self.store.connection.execute('SELECT finish, quantity FROM inventory WHERE card_id=? ORDER BY finish', (row['card_id'],)).fetchall()
+        if owned:
+            lines.append('Collection · ' + ', '.join((f'{r['quantity']} {r['finish']}' for r in owned)))
+        if 'quantity' in row:
+            lines.append(f'Copies in this view · {row['quantity']}')
+        card = self.store.get_card(row['card_id'])
+        price = row.get('unit_price')
+        if price is None and card:
+            price = card['price_foil_usd' if row.get('finish') == 'Foil' else 'price_usd']
+        if price is not None:
+            lines.append(f'{tr("Unit price")} · ${price:.2f}')
+        usage = self.store.connection.execute('SELECT k.name, SUM(d.quantity) AS qty FROM deck_cards d JOIN decks k ON k.id=d.deck_id\n               WHERE d.card_id=? GROUP BY k.id ORDER BY k.name', (row['card_id'],)).fetchall()
+        if usage:
+            lines.append('Decks · ' + ', '.join((f'{r['name']} ×{r['qty']}' for r in usage)))
+        set_widget_text(self.caption, '\n'.join(lines))
+        self.preview_timer.start()
+
+    def _start_preview(self):
+        if self.pending_preview is None:
+            return
+        request_id, card_id, cancel = self.pending_preview
+
+        def worker():
+            try:
+                data = load_preview(card_id, self.image_dir, cancel)
+                error = None
+            except Exception as exc:
+                data, error = (None, str(exc))
+            if not cancel.is_set():
                 try:
-                    indexed_count = index_store.sync_catalog(path)
-                finally:
-                    index_store.close()
-            result = (path, card_count, indexed_count, updated, check_images)
+                    self.events.preview.emit(request_id, data, error)
+                except RuntimeError:
+                    pass
+        threading.Thread(target=worker, daemon=True).start()
+
+    @Slot(int, object, object)
+    def _show_preview(self, request_id, data, error):
+        if request_id != self.preview_id or self.closing:
+            return
+        pixmap = QPixmap()
+        if error or not data or (not pixmap.loadFromData(data)):
+            self._preview_pixmap = None
+            set_widget_text(self.preview_image, 'Image unavailable')
+            self.preview_image.setToolTip(tr(str(error) if error else 'Could not read image.'))
+            return
+        self.preview_image.setToolTip('')
+        self._preview_pixmap = pixmap
+        self._scale_preview()
+
+    def _scale_preview(self):
+        if self._preview_pixmap is not None and (not self._preview_pixmap.isNull()):
+            self.preview_image.setPixmap(self._preview_pixmap.scaled(self.preview_image.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, 'preview_image'):
+            self._scale_preview()
+        self._schedule_alignment()
+        self._queue_state_save()
+
+    def _run(self, name, function):
+        if name in self.tasks or self.closing:
+            return
+        self.tasks.add(name)
+
+        def worker():
+            try:
+                result = function()
+            except Exception as error:
+                self.events.finished.emit(name, None, str(error))
+            else:
+                self.events.finished.emit(name, result, None)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def check_app_update(self, manual=True):
+        if self.tasks & {'app_update_check', 'app_update_download'}:
+            return
+        self._manual_app_update = manual
+        if manual:
+            set_widget_text(self.status, 'Checking for a new app version…')
+        self._run('app_update_check', check_for_update)
+
+    def _offer_app_update(self, release):
+        if release is None:
+            if self._manual_app_update:
+                show_information(self, 'Updates', f'You already have version {VERSION}.')
+            return
+        if not self._manual_app_update and self.store.get_preference('skipped_app_version', '') == release.version:
+            return
+        self._update_release = release
+        can_install = bool(getattr(sys, 'frozen', False) and release.asset)
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle('Update available')
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        notes = release.notes[:2500].strip()
+        dialog.setText(f'Version available {release.version}. Your version is {VERSION}.')
+        if notes:
+            dialog.setInformativeText(notes)
+        action = dialog.addButton('Download update' if can_install else 'Open download page', QMessageBox.ButtonRole.AcceptRole)
+        skip = dialog.addButton('Skip this version', QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton('Later', QMessageBox.ButtonRole.RejectRole)
+        translate_tree(dialog, self.language)
+        dialog.exec()
+        if dialog.clickedButton() == skip:
+            self.store.set_preference('skipped_app_version', release.version)
+        elif dialog.clickedButton() == action:
+            if not can_install:
+                QDesktopServices.openUrl(QUrl(release.page))
+                return
+            self.update_cancel = threading.Event()
+            cancel = self.update_cancel
+            self.update_cancel_button.show()
+            set_widget_text(self.status, 'Downloading and verifying update…')
+            self._run('app_update_download', lambda: download_update(release, APP_DATA_DIR / 'updates', cancel))
+
+    def _offer_install_update(self, path):
+        release = self._update_release
+        if release is None:
+            return
+        if sys.platform == 'linux' and (not can_install_deb()):
+            answer = show_question(self, 'Verified update', 'Open the package with your system software manager to install it.', QMessageBox.StandardButton.Open | QMessageBox.StandardButton.Cancel)
+            if answer == QMessageBox.StandardButton.Open:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+            return
+        answer = show_question(self, 'Verified update', 'The update is ready. The app will close to install it and reopen afterward. Your collection and decks will be kept. Linux may request system authorization. Continue?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._pending_update = (path, release.digest, release.size)
+        if not self.close() and (not self.closing):
+            self._pending_update = None
+
+    def _launch_pending_update(self):
+        if self._pending_update:
+            try:
+                launch_install(*self._pending_update)
+            except Exception as error:
+                show_warning(None, 'Could not start installation', str(error))
+
+    def _refresh_network_status(self):
+        self.network_banner.setVisible(network_failed())
+        self.network_retry.setEnabled('connection' not in self.tasks)
+
+    def _retry_network(self):
+        self.network_retry.setEnabled(False)
+        self._run('connection', lambda: get_bulk_metadata(force=True))
+
+    def _start_after_first_run_check(self):
+        state = self.store.get_preference('initial_setup_complete', None)
+        if state is None:
+            existing_keys = {row[0] for row in self.store.connection.execute("SELECT key FROM app_meta WHERE key IN ('language','ui_state','catalog_signature','image_download_mode')")}
+            has_existing_data = bool(existing_keys or self.store.card_count() or self.store.connection.execute('SELECT 1 FROM inventory LIMIT 1').fetchone() or self.store.connection.execute('SELECT 1 FROM decks LIMIT 1').fetchone())
+            if has_existing_data:
+                self.store.set_preference('initial_setup_complete', True)
+                state = '1'
+        if state == '1':
+            self._startup()
+            if getattr(sys, 'frozen', False):
+                QTimer.singleShot(5000, lambda: self.check_app_update(False))
+            return
+        self._show_initial_setup()
+
+    def _show_initial_setup(self):
+        self.central_widget.setEnabled(False)
+        self._setup_blur_effect = QGraphicsBlurEffect(self.central_widget)
+        self._setup_blur_effect.setBlurRadius(13)
+        self.central_widget.setGraphicsEffect(self._setup_blur_effect)
+        available = self._available_image_languages() or sorted(LANGUAGE_NAMES)
+        wizard = FirstRunWizard(available, self.language, self)
+        self._setup_wizard = wizard
+        wizard.language_changed.connect(self._preview_setup_language)
+        wizard.preparation_requested.connect(self._start_initial_preparation)
+        wizard.finished.connect(self._initial_setup_closed)
+        wizard.open()
+
+    def _preview_setup_language(self, language):
+        self.language = 'en' if language == 'en' else 'es'
+        set_language(self.language)
+        translate_tree(self, self.language)
+        for code, action in self.language_actions.items():
+            action.setChecked(code == self.language)
+
+    def _remove_setup_blur(self):
+        if self._setup_blur_effect is not None:
+            self.central_widget.setGraphicsEffect(None)
+            self._setup_blur_effect = None
+        self.central_widget.setEnabled(True)
+
+    def _start_initial_preparation(self, options):
+        self.language = options['language']
+        set_language(self.language)
+        self.store.set_preference('language', self.language)
+        self.store.set_preference('image_download_mode', options['image_mode'])
+        self.store.set_preference('image_download_languages', ','.join(options['image_languages']))
+        self.store.set_preference('theme', options['theme'])
+        self.store.set_preference('scanner_stabilize', options['scanner_stabilize'])
+        self._change_theme(options['theme'] == 'light')
+        self._preview_setup_language(self.language)
+        wizard = self._setup_wizard
+        if wizard is None:
+            return
+        self.tasks.add('initial_setup')
+
+        def worker():
+            try:
+                result = self._prepare_initial_setup(options, wizard.preparation_progress.emit)
+                error = None
+            except Exception as exception:
+                result, error = (None, str(exception))
+            wizard.preparation_finished.emit(result, error)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _prepare_initial_setup(self, options, report):
+        warnings = []
+        report(2, tr('Checking the local catalog…', self.language))
+        compact_cache(self.image_dir)
+        paths = catalog_files(self.catalog_dir)
+        local_path = max(paths, key=lambda path: _catalog_timestamp(path) or datetime.min.replace(tzinfo=timezone.utc)) if paths else None
+        try:
+            path, _count, updated = update_catalog(force=False, output_dir=self.catalog_dir)
+            report(18, tr('Card catalog ready to sync…', self.language))
         except Exception as error:
-            self.root.after(0, self._finish_catalog_update, None, error, force, check_images)
+            path = local_path
+            if path is None:
+                warnings.append(tr('Could not download the Scryfall catalog', self.language) + f': {tr(str(error), self.language)}')
+            else:
+                warnings.append(tr('Could not check for a catalog update', self.language) + f': {tr(str(error), self.language)}')
+        if path is not None:
+            report(22, tr('Syncing the local catalog…', self.language))
+            store = CollectionStore(self.database_path)
+            try:
+                store.sync_catalog(path)
+                card_total = store.card_count()
+                selected = set(options['image_languages'])
+                selected_total = store.connection.execute('SELECT COUNT(*) FROM cards WHERE lower(lang) IN (' + ','.join(('?' for _ in selected)) + ')', sorted(selected)).fetchone()[0] if selected else 0
+            finally:
+                store.close()
+            report(30, tr('Local catalog ready.', self.language))
         else:
-            self.root.after(0, self._finish_catalog_update, result, None, force, check_images)
+            card_total = 0
+            selected_total = 0
+        if options['image_mode'] == 'all' and selected_total:
+            estimate = estimate_images(self.database_path, self.image_dir, set(options['image_languages']))
+            if estimate['missing']:
+                report(31, tr('Downloading selected images…', self.language))
+                download_error = threading.Event()
 
-    def _finish_catalog_update(self, result, error, force: bool, check_images: bool):
-        self._catalog_update_running = False
-        self.update_button.configure(state="normal")
-        if self._close_requested:
-            self._try_finalize_close()
-            return
-        if error is not None:
-            self.status_var.set("No se pudo comprobar Scryfall; el catálogo local sigue disponible")
-            if force:
-                messagebox.showerror("Error al actualizar", str(error), parent=self.root)
-            if check_images:
-                self.root.after(250, self._maybe_prompt_missing_images)
-            return
+                def image_progress(done, total, downloaded, skipped, failed):
+                    percent = 31 + int(48 * done / max(total, 1))
+                    report(percent, tr('Downloading images', self.language) + f' · {done:,}/{total:,} · {downloaded:,} {tr('new', self.language)}')
+                result = download_all_images(self.image_dir, image_progress, download_error, total_hint=estimate['total'], languages=set(options['image_languages']))
+                if result['failed'] or result['offline'] or result['restricted']:
+                    warnings.append(tr('The image download did not finish completely.', self.language))
+            else:
+                report(79, tr('The selected images are already cached.', self.language))
+        else:
+            report(79, tr('Bulk image download was skipped.', self.language))
+        total_images = indexable_count(self.image_dir)
+        report(80, tr('Preparing the local visual index…', self.language))
+        if total_images:
+            cancel = threading.Event()
 
-        path, card_count, indexed_count, updated, check_images = result
-        if updated:
+            def index_progress(count, message):
+                fraction = min(1.0, count / max(total_images, 1))
+                report(80 + int(19 * fraction), tr(message, self.language))
+            build_index(self.image_dir, self.database_path, cancel, index_progress, continuous=False)
+        report(100, tr('Setup finished.', self.language))
+        return {'warnings': warnings, 'catalog_count': card_total}
+
+    def _initial_setup_closed(self, result):
+        wizard = self._setup_wizard
+        if wizard is None:
+            return
+        if 'initial_setup' in self.tasks:
+            self.tasks.discard('initial_setup')
+        accepted = result == QDialog.DialogCode.Accepted and wizard.preparation_complete
+        self._setup_wizard = None
+        self._remove_setup_blur()
+        if accepted:
+            self.store.set_preference('initial_setup_complete', True)
             self.refresh_inventory()
-            for item in self.results_tree.get_children():
-                self.results_tree.delete(item)
-            self.status_var.set(
-                f"Catálogo actualizado: {card_count:,} cartas; {indexed_count:,} impresiones indexadas"
-            )
+            warnings = wizard.preparation_page.details.text()
+            set_widget_text(self.status, warnings or tr('Setup complete.', self.language))
+            if getattr(sys, 'frozen', False):
+                QTimer.singleShot(5000, lambda: self.check_app_update(False))
         else:
-            self.status_var.set(f"Catálogo al día ({path.name}); no se descargó el bulk")
-        if check_images:
-            self.root.after(250, self._maybe_prompt_missing_images)
+            QTimer.singleShot(0, self._startup)
+
+    def _startup(self):
+        self.central_widget.setEnabled(False)
+
+        def sync():
+            compact_cache(self.image_dir)
+            paths = [(p, _catalog_timestamp(p)) for p in catalog_files(self.catalog_dir)]
+            paths = [(p, stamp) for p, stamp in paths if stamp is not None]
+            if not paths:
+                return None
+            path = max(paths, key=lambda item: item[1])[0]
+            store = CollectionStore(self.database_path)
+            try:
+                store.sync_catalog(path)
+            finally:
+                store.close()
+            return str(path)
+        set_widget_text(self.status, 'Preparing local catalog…')
+        self.update_button.setEnabled(False)
+        self._run('startup', sync)
+
+    def update_catalog(self, force=False):
+        if self.tasks & {'startup', 'catalog'}:
+            return
+        set_widget_text(self.status, 'Checking Scryfall catalog…')
+        self.update_button.setEnabled(False)
+        self._manual_update = force
+
+        def update():
+            path, count, updated = update_catalog(force=force, output_dir=self.catalog_dir)
+            self.events.indexing.emit(True)
+            try:
+                store = CollectionStore(self.database_path)
+                try:
+                    store.sync_catalog(path)
+                finally:
+                    store.close()
+            finally:
+                self.events.indexing.emit(False)
+            return (str(path), count, updated, force)
+        self._run('catalog', update)
+
+    @Slot(bool)
+    def _indexing(self, active):
+        if not self.closing:
+            self.central_widget.setEnabled(not active)
+            if active:
+                set_widget_text(self.status, 'Indexing catalog…')
+
+    @Slot(str, object, object)
+    def _task_finished(self, name, result, error):
+        self.tasks.discard(name)
+        if self.closing:
+            if not self.tasks:
+                self.close()
+            return
+        if name == 'app_update_check':
+            if error:
+                if self._manual_app_update:
+                    show_warning(self, 'Updates', error)
+            else:
+                self._offer_app_update(result)
+            return
+        if name == 'app_update_download':
+            self.update_cancel_button.hide()
+            if error:
+                show_warning(self, 'Updates', error)
+            elif result:
+                set_widget_text(self.status, 'Update downloaded and verified.')
+                self._offer_install_update(result)
+            else:
+                set_widget_text(self.status, 'Update download canceled.')
+            return
+        if name == 'connection':
+            self._refresh_network_status()
+            set_widget_text(self.status, f'Could not connect: {error}' if error else 'Connection to Scryfall restored.')
+            return
+        if name in {'scanner_estimate', 'images_estimate'}:
+            if error:
+                set_widget_text(self.status, f'Could not estimate the download: {error}')
+                if name == 'scanner_estimate':
+                    self._show_scanner()
+                else:
+                    show_warning(self, 'Images', error)
+                return
+            if name == 'scanner_estimate' and result['total'] and (not result['missing']):
+                self._show_scanner()
+                return
+            self._show_image_choice(result, scanner=name == 'scanner_estimate')
+            return
+        if name == 'startup':
+            self.central_widget.setEnabled(True)
+            self.update_button.setEnabled(True)
+            if error:
+                set_widget_text(self.status, f'Catalog preparation failed: {error}')
+                show_warning(self, 'Local catalog', error)
+                return
+            self.refresh_inventory()
+            if result:
+                self.update_catalog()
+            elif not self.store.get_preference('ask_missing_catalog'):
+                set_widget_text(self.status, 'No catalog is available. You can download it using Update catalog.')
+            elif show_question(self, 'Catalog missing', 'Download the Scryfall catalog?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+                self.update_catalog(force=True)
+            else:
+                set_widget_text(self.status, 'No catalog is available. You can download it using Update catalog.')
+        elif name == 'catalog':
+            self.update_button.setEnabled(True)
+            if error:
+                set_widget_text(self.status, f'Catalog update failed: {error}')
+                if self._manual_update:
+                    show_warning(self, 'Update', error)
+                return
+            path, count, updated, _force = result
+            set_widget_text(self.status, f'Catalog updated: {count:,} printings' if updated else 'Catalog is up to date')
+            if updated:
+                self.catalog_model.replace([])
+                self.refresh_inventory()
+            self._maybe_images()
+        elif name == 'images':
+            self.cancel_button.hide()
+            self.image_cancel = None
+            if error:
+                set_widget_text(self.status, f'Image download failed: {error}')
+                show_warning(self, 'Images', error)
+                return
+            if not result['cancelled'] and (not result['failed']) and (not result.get('offline')) and (not result.get('restricted')) and self._image_signature:
+                self.store.set_preference('images_complete_catalog', self._image_signature)
+            set_widget_text(self.status, f'Images: {result['downloaded']:,} new, {result['skipped']:,} skipped, {result['failed']:,} errors' + (' · canceled' if result['cancelled'] else '') + (' · paused because the connection was lost' if result.get('offline') else '') + (' · stopped due to a Scryfall restriction; wait before resuming' if result.get('restricted') else ''))
+
+    def _set_image_mode(self, mode):
+        self.store.set_preference('image_download_mode', mode)
+        set_widget_text(self.status, 'Image preference saved.')
 
     def _catalog_signature(self):
-        catalog_files = list(self.catalog_dir.glob("mtg_card_data_*.csv"))
-        if not catalog_files:
-            return None
-        catalog = max(catalog_files, key=lambda path: path.stat().st_mtime_ns)
-        stat = catalog.stat()
-        return f"{catalog.name}:{stat.st_size}:{stat.st_mtime_ns}"
+        paths = [(p, _catalog_timestamp(p)) for p in catalog_files(self.catalog_dir)]
+        paths = [(p, stamp) for p, stamp in paths if stamp is not None]
+        if not paths:
+            return ''
+        path = max(paths, key=lambda item: item[1])[0]
+        stat = path.stat()
+        return f'{path.name}:{stat.st_size}:{stat.st_mtime_ns}'
 
-    def _maybe_prompt_missing_images(self):
-        signature = self._catalog_signature()
-        if not signature or self.store.get_preference("images_complete_catalog", "") == signature:
+    def _available_image_languages(self):
+        return [row[0].lower() for row in self.store.connection.execute("SELECT DISTINCT lower(lang) FROM cards WHERE lang != '' ORDER BY lower(lang)")]
+
+    def _selected_image_languages(self):
+        available = set(self._available_image_languages())
+        stored = self.store.get_preference('image_download_languages', 'en')
+        selected = {value.strip().lower() for value in stored.split(',') if value.strip()} & available
+        if not selected and 'en' in available:
+            selected = {'en'}
+        return selected
+
+    def _image_download_signature(self):
+        catalog = self._catalog_signature()
+        languages = ','.join(sorted(self._selected_image_languages()))
+        return f'{catalog}|languages={languages}' if catalog else ''
+
+    def _choose_image_languages(self):
+        languages = self._available_image_languages()
+        if not languages:
+            show_information(self, 'Download languages', 'Download the card catalog first.')
+            return False
+        selected = self._selected_image_languages()
+        dialog = QDialog(self)
+        dialog.setWindowTitle('Languages to download')
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel('Select the languages whose images you want included in the bulk download.\nThe rest will download when you open those cards.'))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        choices = QWidget()
+        choices_layout = QVBoxLayout(choices)
+        checks = {}
+        for code in languages:
+            label = f'{language_name(code, self.language)} ({code.upper()})'
+            check = QCheckBox(label)
+            check.setChecked(code in selected)
+            checks[code] = check
+            choices_layout.addWidget(check)
+        choices_layout.addStretch()
+        scroll.setWidget(choices)
+        layout.addWidget(scroll, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText('Save')
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(390, min(600, 130 + len(checks) * 31))
+        translate_tree(dialog, self.language)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        chosen = {code for code, check in checks.items() if check.isChecked()}
+        if not chosen:
+            show_information(self, 'Download languages', 'Select at least one language.')
+            return False
+        self.store.set_preference('image_download_languages', ','.join(sorted(chosen)))
+        set_widget_text(self.status, 'Bulk download languages saved: ' + ', '.join((code.upper() for code in sorted(chosen))))
+        return True
+
+    def _selected_image_count(self):
+        languages = sorted(self._selected_image_languages())
+        if not languages:
+            return 0
+        placeholders = ','.join(('?' for _ in languages))
+        row = self.store.connection.execute(f'SELECT COUNT(*) FROM cards WHERE lower(lang) IN ({placeholders})', languages).fetchone()
+        return int(row[0] or 0)
+
+    def _maybe_images(self):
+        signature = self._image_download_signature()
+        if not signature or self.store.get_preference('images_complete_catalog', '') == signature:
             return
-        mode = self.store.get_preference("image_download_mode", "ask")
-        if mode == "on_demand":
-            self.status_var.set("Modo bajo demanda activo: las imágenes se guardan al ver cada carta")
-        elif mode == "all":
-            self._start_image_download()
-        else:
-            self._ask_image_mode()
+        mode = self.store.get_preference('image_download_mode', 'ask')
+        if mode == 'all':
+            self.start_images()
+        elif mode == 'ask':
+            self.confirm_images()
 
-    def _estimated_image_storage(self):
-        estimated_bytes = self.store.card_count() * IMAGE_SIZE_SAMPLE_AVERAGE_BYTES
-        return estimated_bytes / 1_000_000_000, estimated_bytes / (1024 ** 3)
-
-    def _set_image_mode(self, mode: str):
-        self.image_mode_var.set(mode)
-        self.store.set_preference("image_download_mode", mode)
-        descriptions = {
-            "ask": "Se preguntará al iniciar si falta la caché de imágenes.",
-            "all": "La descarga completa continuará automáticamente al iniciar.",
-            "on_demand": "Las imágenes se descargarán solo al seleccionar una carta.",
-        }
-        self.status_var.set(descriptions[mode])
-
-    def _ask_image_mode(self):
-        estimated_gb, estimated_gib = self._estimated_image_storage()
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Imágenes de las cartas")
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        dialog.grab_set()
-        content = ttk.Frame(dialog, padding=18)
-        content.grid(sticky="nsew")
-        ttk.Label(
-            content,
-            text=(
-                "El catálogo no tiene una caché completa de imágenes. "
-                f"Para {self.store.card_count():,} impresiones, descargar todas ocuparía "
-                f"aprox. {estimated_gb:.1f} GB ({estimated_gib:.1f} GiB). "
-                "Estimación basada en una muestra de 20 imágenes pequeñas; el tamaño real varía. "
-                "La descarga completa puede tardar bastante, se puede cancelar y reanudar."
-            ),
-            wraplength=460,
-            justify="left",
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 14))
-        dont_ask_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(content, text="No volver a mostrar", variable=dont_ask_var).grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(0, 14)
-        )
-
-        def finish(choice: str):
-            if dont_ask_var.get():
-                if choice in {"later", "on_demand"}:
-                    choice = "on_demand"
-                self.store.set_preference("image_download_mode", choice)
-                self.image_mode_var.set(choice)
-            dialog.grab_release()
-            dialog.destroy()
-            if choice == "all":
-                if dont_ask_var.get():
-                    self._set_image_mode("all")
-                self._start_image_download()
-            elif choice == "on_demand":
-                self._set_image_mode("on_demand")
-            else:
-                self.status_var.set("Descarga pospuesta; puedes elegir el modo desde Configuración")
-
-        ttk.Button(content, text="Ahora no", command=lambda: finish("later")).grid(
-            row=2, column=0, sticky="e", padx=(0, 6)
-        )
-        ttk.Button(content, text="Solo al verlas", command=lambda: finish("on_demand")).grid(
-            row=2, column=1, sticky="e", padx=6
-        )
-        ttk.Button(content, text="Descargar todas", command=lambda: finish("all")).grid(
-            row=2, column=2, sticky="e", padx=(6, 0)
-        )
-        dialog.protocol("WM_DELETE_WINDOW", lambda: finish("later"))
-        dialog.bind("<Escape>", lambda _event: finish("later"))
-        dialog.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_height()) // 2
-        dialog.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-
-    def _confirm_image_download(self):
-        self._ask_image_mode()
-
-    def _start_image_download(self):
-        if self._image_download_running:
-            return
+    def confirm_images(self):
         if not self.store.card_count():
-            messagebox.showinfo("Catálogo necesario", "Descarga el catálogo antes de descargar imágenes.", parent=self.root)
+            show_information(self, 'Images', 'Download the catalog first.')
             return
-        self._image_download_running = True
-        cancel_event = threading.Event()
-        self._image_cancel_event = cancel_event
-        self.image_progress.configure(maximum=max(self.store.card_count(), 1), value=0)
-        self.image_progress.grid()
-        self.cancel_images_button.grid()
-        self.cancel_images_button.configure(state="normal")
-        self.status_var.set("Preparando descarga de imágenes…")
-        threading.Thread(
-            target=self._image_download_worker,
-            args=(self.store.card_count(), cancel_event),
-            daemon=True,
-        ).start()
+        self._request_image_estimate('images_estimate')
 
-    def _image_download_worker(self, total_hint: int, cancel_event: threading.Event):
-        try:
-            from main import download_all_images
+    def _request_image_estimate(self, name):
+        if self.tasks & {'scanner_estimate', 'images_estimate'}:
+            return
+        languages = self._selected_image_languages()
+        self._run(name, lambda: estimate_images(self.database_path, self.image_dir, languages))
 
+    def _show_image_choice(self, estimate, scanner=False):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle('Images and recognition' if scanner else 'Card images')
+        selected_codes = ', '.join((code.upper() for code in sorted(self._selected_image_languages()))) or '—'
+        explanation = f'Saved images can improve matching accuracy when the webcam cannot read the card name. Speed may vary, and heavy blur limits results. Editions with the same art may still require the set code and collector number. The visual index is prepared while the scanner is open. The bulk download includes only the selected languages: {selected_codes}. Other images download when you open those cards.'
+        if not estimate['total']:
+            note = 'Download the card catalog first to estimate the image download.' if not self.store.card_count() else 'The catalog has no printings in the selected languages. Choose other languages in Settings.'
+            dialog.setText(explanation + '\n\n' + note)
+        else:
+            gb = estimate['bytes'] / 1000000000
+            size = f'{gb:.2f} GB' if gb >= 0.01 else f'{estimate['bytes'] / 1000000:.1f} MB'
+            dialog.setText(explanation + f'\n\nImages pending · {estimate['missing']:,} of {estimate['total']:,}\nEstimated download · {size} as thumbnails. This may take a long time. The data catalog is downloaded separately.')
+            if 'images' in self.tasks:
+                dialog.setInformativeText('An image download is already in progress.')
+        all_button = None
+        if estimate['missing'] and 'images' not in self.tasks:
+            all_button = dialog.addButton('Download and open' if scanner else 'Download all', QMessageBox.ButtonRole.AcceptRole)
+        demand = None
+        if scanner:
+            dialog.addButton('Open without downloading', QMessageBox.ButtonRole.RejectRole)
+        else:
+            demand = dialog.addButton('Only when viewed', QMessageBox.ButtonRole.ActionRole)
+            dialog.addButton('Not now', QMessageBox.ButtonRole.RejectRole)
+        languages_button = dialog.addButton('Choose languages…', QMessageBox.ButtonRole.ActionRole)
+        translate_tree(dialog, self.language)
+        dialog.exec()
+        if all_button is not None and dialog.clickedButton() == all_button:
+            self.start_images(estimate['total'])
+        elif demand is not None and dialog.clickedButton() == demand:
+            self._set_image_mode('on_demand')
+        elif dialog.clickedButton() == languages_button and self._choose_image_languages():
+            self._request_image_estimate('scanner_estimate' if scanner else 'images_estimate')
+        if scanner:
+            self._show_scanner()
+
+    def start_images(self, total_hint=None):
+        if 'images' in self.tasks or self.closing:
+            return
+        self.image_cancel = threading.Event()
+        cancel = self.image_cancel
+        self._image_signature = self._image_download_signature()
+        languages = self._selected_image_languages()
+        total = self._selected_image_count() if total_hint is None else int(total_hint)
+        self.cancel_button.setEnabled(True)
+        self.cancel_button.show()
+        set_widget_text(self.status, 'Preparing image download…')
+
+        def download():
             last_report = 0.0
 
             def report(done, total, downloaded, skipped, failed):
                 nonlocal last_report
                 now = time.monotonic()
-                if now - last_report < 0.25 and done < total:
-                    return
-                last_report = now
-                self.root.after(
-                    0,
-                    self._update_image_progress,
-                    done,
-                    total,
-                    downloaded,
-                    skipped,
-                    failed,
-                )
+                if now - last_report >= 0.25:
+                    last_report = now
+                    self.events.progress.emit((done, total, downloaded, skipped, failed))
+            return download_all_images(self.image_dir, report, cancel, total_hint=total, languages=languages)
+        self._run('images', download)
 
-            result = download_all_images(
-                IMAGE_CACHE_DIR,
-                report,
-                cancel_event,
-                total_hint=total_hint,
-            )
+    @Slot(object)
+    def _image_progress(self, values):
+        done, total, downloaded, skipped, failed = values
+        set_widget_text(self.status, f'Images {done:,}/{total:,} · new {downloaded:,} · errors {failed:,}')
+
+    def cancel_images(self):
+        if self.image_cancel:
+            self.image_cancel.set()
+            self.cancel_button.setEnabled(False)
+            set_widget_text(self.status, 'Canceling download…')
+
+    def add_selected(self):
+        row = self._row(self.catalog_table.currentIndex())
+        if not row or not self.finish.currentText():
+            set_widget_text(self.status, 'Select a card and an available finish.')
+            return
+        try:
+            self.store.add_card(row['card_id'], self.finish.currentText(), self.quantity.value())
         except Exception as error:
-            self.root.after(0, self._finish_image_download, None, error)
-        else:
-            self.root.after(0, self._finish_image_download, result, None)
-
-    def _update_image_progress(self, done: int, total: int, downloaded: int, skipped: int, failed: int):
-        self.image_progress.configure(maximum=max(total, 1), value=min(done, total))
-        self.status_var.set(
-            f"Imágenes: {done:,}/{total:,} · descargadas {downloaded:,} · "
-            f"ya existentes {skipped:,} · errores {failed:,}"
-        )
-
-    def _cancel_image_download(self):
-        if self._image_cancel_event:
-            self._image_cancel_event.set()
-            self.cancel_images_button.configure(state="disabled")
-            self.status_var.set("Cancelando; se conservarán las imágenes descargadas…")
-
-    def _finish_image_download(self, result, error):
-        self._image_download_running = False
-        self._image_cancel_event = None
-        self.cancel_images_button.grid_remove()
-        if self._close_requested:
-            self._try_finalize_close()
+            show_warning(self, 'Could not add', str(error))
             return
-        if error is not None:
-            self.status_var.set("Falló la descarga de imágenes; puedes reanudarla desde Configuración")
-            messagebox.showerror("Error descargando imágenes", str(error), parent=self.root)
-            return
-
-        if not result["cancelled"] and not result["failed"]:
-            signature = self._catalog_signature()
-            if signature:
-                self.store.set_preference("images_complete_catalog", signature)
-        if result["cancelled"]:
-            self.status_var.set(
-                f"Descarga pausada: {result['downloaded']:,} imágenes nuevas. "
-                "Puedes reanudarla desde Configuración."
-            )
-        else:
-            self.status_var.set(
-                f"Imágenes listas: {result['downloaded']:,} nuevas, "
-                f"{result['skipped']:,} omitidas, {result['failed']:,} errores"
-            )
-
-    @staticmethod
-    def _price_text(value):
-        return f"${value:.2f}" if value is not None else "N/D"
-
-    @staticmethod
-    def _color_symbols(identity: str) -> str:
-        if not identity:
-            return ""
-        mapping = {"W": "⬜", "U": "🟦", "B": "⬛", "R": "🟥", "G": "🟩", "C": ""}
-        return "".join(mapping.get(color, "") for color in identity.upper())
-
-    def _sort_inventory(self, column: str):
-        if self._inventory_sort_column == column:
-            self._inventory_sort_reverse = not self._inventory_sort_reverse
-        else:
-            self._inventory_sort_column = column
-            self._inventory_sort_reverse = False
-        for heading in ("name", "set", "number", "finish", "quantity", "unit", "total"):
-            title = dict(
-                name="Carta", set="Set", number="N.º", finish="Acabado", quantity="Copias",
-                unit="Unitario", total="Subtotal",
-            )[heading]
-            if heading == column:
-                title += " ▼" if self._inventory_sort_reverse else " ▲"
-            self.inventory_tree.heading(heading, text=title)
-        colors_title = "Colores"
-        if column == "colors":
-            colors_title += " ▼" if self._inventory_sort_reverse else " ▲"
-        self.inventory_tree.heading("#0", text=colors_title)
         self.refresh_inventory()
+        set_widget_text(self.status, 'Card added to the collection.')
 
-    def search_catalog(self):
-        query = self.search_var.get().strip()
-        for item in self.results_tree.get_children():
-            self.results_tree.delete(item)
-        if not query:
-            self.status_var.set("Escribe nombre, set o número de colección para buscar")
-            return
-        results = self.store.search_cards(query)
-        for card in results:
-            finishes = []
-            if card["nonfoil_available"]:
-                finishes.append("Normal")
-            if card["foil_available"]:
-                finishes.append("Foil")
-            self.results_tree.insert(
-                "",
-                "end",
-                iid=card["card_id"],
-                values=(
-                    card["name"],
-                    card["set_code"],
-                    card["collector_number"],
-                    card["rarity"],
-                    " / ".join(finishes),
-                    self._price_text(card["price_usd"]),
-                ),
-            )
-        self.status_var.set(f"{len(results)} resultados (máximo 200)")
-        if results:
-            self.results_tree.selection_set(results[0]["card_id"])
-            self.results_tree.focus(results[0]["card_id"])
-
-    def _select_catalog_card(self, _event=None):
-        selection = self.results_tree.selection()
-        if not selection:
-            return
-        card = self.store.get_card(selection[0])
-        if not card:
-            return
-        finishes = []
-        if card["nonfoil_available"]:
-            finishes.append("Normal")
-        if card["foil_available"]:
-            finishes.append("Foil")
-        self.finish_combo.configure(values=finishes)
-        self.finish_var.set(finishes[0] if finishes else "Normal")
-        self.selection_var.set(
-            f"{card['name']} ({card['set_code']} {card['collector_number']})"
-        )
-        self.quantity_var.set(value="1")
-        self._request_card_preview(card["card_id"], card["name"], card["set_code"], card["collector_number"])
-
-    def _select_inventory_card(self, _event=None):
-        selection = self.inventory_tree.selection()
-        if not selection:
-            return
-        card_id, finish = selection[0].rsplit("|", 1)
-        card = self.store.get_card(card_id)
-        if not card:
-            return
-        self._request_card_preview(card_id, card["name"], card["set_code"], card["collector_number"])
-        values = self.inventory_tree.item(selection[0], "values")
-        quantity = values[4]
-        self.preview_caption.configure(
-            text=f"{card['name']} · {card['set_code']} {card['collector_number']} · "
-            f"{finish} · {quantity} en colección"
-        )
-
-    def _request_card_preview(self, card_id: str, name: str, set_code: str, collector_number: str):
-        self._image_request_id += 1
-        request_id = self._image_request_id
-        self._preview_photo = None
-        self.preview_canvas.delete("all")
-        self._preview_canvas_item = self.preview_canvas.create_text(
-            self.preview_canvas.winfo_width() // 2,
-            self.preview_canvas.winfo_height() // 2,
-            text="Cargando imagen…",
-            width=230,
-            fill="#687875",
-        )
-        self.preview_caption.configure(text=f"{name} · {set_code} {collector_number}")
-        threading.Thread(
-            target=self._load_card_preview,
-            args=(request_id, card_id),
-            daemon=True,
-        ).start()
-
-    def _load_card_preview(self, request_id: int, card_id: str):
-        try:
-            normalized_id = str(UUID(card_id))
-            IMAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-            cached_image = IMAGE_CACHE_DIR / f"{normalized_id}.jpg"
-            if cached_image.is_file():
-                image_bytes = cached_image.read_bytes()
-            else:
-                image_bytes = self._download_card_image(normalized_id)
-                cached_image.write_bytes(image_bytes)
-            with Image.open(io.BytesIO(image_bytes)) as source_image:
-                source_image.load()
-                image = source_image.convert("RGB")
-                image.thumbnail((260, 360), Image.Resampling.LANCZOS)
-            self.root.after(0, self._show_card_preview, request_id, image, None)
-        except (OSError, ValueError, requests.RequestException, KeyError) as error:
-            self.root.after(0, self._show_card_preview, request_id, None, error)
-
-    @staticmethod
-    def _download_card_image(card_id: str) -> bytes:
-        card_url = f"https://api.scryfall.com/cards/{card_id}"
-        with requests.get(card_url, headers=SCRYFALL_HEADERS, timeout=(5, 20)) as response:
-            response.raise_for_status()
-            card_data = response.json()
-
-        image_uris = card_data.get("image_uris")
-        if not image_uris:
-            faces = card_data.get("card_faces", [])
-            image_uris = next((face.get("image_uris") for face in faces if face.get("image_uris")), None)
-        if not image_uris:
-            raise ValueError("Scryfall no tiene una imagen para esta impresión")
-
-        image_url = image_uris.get("small") or image_uris.get("normal") or image_uris.get("large")
-        parsed_url = urlparse(image_url or "")
-        if (
-            parsed_url.scheme != "https"
-            or parsed_url.hostname not in {"cards.scryfall.io", "c1.scryfall.com"}
-            or parsed_url.username is not None
-            or parsed_url.password is not None
-        ):
-            raise ValueError("Scryfall devolvió una URL de imagen inesperada")
-
-        with requests.get(image_url, headers=SCRYFALL_HEADERS, timeout=(5, 30), stream=True) as response:
-            response.raise_for_status()
-            content_length = response.headers.get("Content-Length")
-            if content_length and int(content_length) > MAX_IMAGE_BYTES:
-                raise ValueError("La imagen excede el límite de 5 MB")
-            image_data = bytearray()
-            for chunk in response.iter_content(chunk_size=65536):
-                if chunk:
-                    image_data.extend(chunk)
-                    if len(image_data) > MAX_IMAGE_BYTES:
-                        raise ValueError("La imagen excede el límite de 5 MB")
-        return bytes(image_data)
-
-    def _show_card_preview(self, request_id: int, image, error):
-        if request_id != self._image_request_id:
-            return
-        self.preview_canvas.delete("all")
-        if error is not None:
-            self._preview_canvas_item = self.preview_canvas.create_text(
-                self.preview_canvas.winfo_width() // 2,
-                self.preview_canvas.winfo_height() // 2,
-                text="Imagen no disponible",
-                width=230,
-                fill="#687875",
-            )
-            self.status_var.set(f"No se pudo cargar la imagen: {error}")
-            return
-        self._preview_photo = ImageTk.PhotoImage(image, master=self.root)
-        self._preview_canvas_item = self.preview_canvas.create_image(
-            self.preview_canvas.winfo_width() // 2,
-            self.preview_canvas.winfo_height() // 2,
-            image=self._preview_photo,
-            anchor="center",
-        )
-
-    def _center_preview_content(self):
-        if self._preview_canvas_item is not None:
-            self.preview_canvas.coords(
-                self._preview_canvas_item,
-                self.preview_canvas.winfo_width() // 2,
-                self.preview_canvas.winfo_height() // 2,
-            )
-
-    def add_selected_card(self):
-        selection = self.results_tree.selection()
-        if not selection:
-            messagebox.showinfo("Selecciona una carta", "Busca y selecciona una impresión del catálogo.", parent=self.root)
-            return
-        try:
-            quantity = int(self.quantity_var.get())
-            self.store.add_card(selection[0], self.finish_var.get(), quantity)
-        except (ValueError, sqlite3.Error) as error:
-            messagebox.showerror("No se pudo añadir", str(error), parent=self.root)
-            return
-        self.quantity_var.set(value="1")
-        self.refresh_inventory()
-        self.status_var.set(f"Añadidas {quantity} copias a la colección")
-
-    def refresh_inventory(self):
-        rows = self.store.inventory()
-        prepared = []
-        copies = 0
-        estimated_value = 0.0
-        for row in rows:
-            total = row["unit_price"] * row["quantity"] if row["unit_price"] is not None else None
-            copies += row["quantity"]
-            if total is not None:
-                estimated_value += total
-            prepared.append((row, total))
-
-        column = self._inventory_sort_column
-        reverse = self._inventory_sort_reverse
-
-        def sort_key(item):
-            row, total = item
-            if column == "quantity":
-                return row["quantity"]
-            if column == "unit":
-                return row["unit_price"] if row["unit_price"] is not None else float("-inf")
-            if column == "total":
-                return total if total is not None else float("-inf")
-            if column == "set":
-                return (row["set_code"] or "").upper()
-            if column == "number":
-                return (row["collector_number"] or "").upper()
-            if column == "finish":
-                return row["finish"]
-            if column == "colors":
-                return (row["color_identity"] or "").upper()
-            return (row["name"] or "").upper()
-
-        prepared.sort(key=sort_key, reverse=reverse)
-        for item in self.inventory_tree.get_children():
-            self.inventory_tree.delete(item)
-        for row, total in prepared:
-            self.inventory_tree.insert(
-                "",
-                "end",
-                iid=f"{row['card_id']}|{row['finish']}",
-                image=self._inventory_color_image(row["color_identity"]),
-                values=(
-                    row["name"],
-                    row["set_code"],
-                    row["collector_number"],
-                    row["finish"],
-                    row["quantity"],
-                    self._price_text(row["unit_price"]),
-                    self._price_text(total),
-                ),
-            )
-        self.summary_var.set(f"{copies:,} copias | valor estimado: ${estimated_value:,.2f}")
-
-    def _inventory_color_image(self, identity: str):
-        if identity not in self._inventory_color_images:
-            symbols = self._color_symbols(identity)
-            icon_size = 16
-            width = max(icon_size, len(symbols) * icon_size)
-            image = Image.new("RGBA", (width, 24), (255, 255, 255, 0))
-            draw = ImageDraw.Draw(image)
-            font_size = int(round(icon_size * 72 / 96, 0))
+    def adjust(self, change):
+        row = self._row(self.inventory_table.currentIndex())
+        if row:
             try:
-                font = ImageFont.truetype("seguiemj.ttf", size=font_size)
-            except OSError:
-                font = ImageFont.load_default()
-            draw.text(
-                (width / 2, 12),
-                symbols,
-                embedded_color=True,
-                font=font,
-                anchor="mm",
-            )
-            self._inventory_color_images[identity] = ImageTk.PhotoImage(image, master=self.root)
-        return self._inventory_color_images[identity]
+                self.store.adjust_card(row['card_id'], row['finish'], change)
+            except ValueError as error:
+                show_warning(self, 'Copies reserved', str(error))
+                return
+            self.refresh_inventory()
+            set_widget_text(self.status, 'Quantity updated.')
 
-    def _selected_inventory_key(self):
-        selection = self.inventory_tree.selection()
-        if not selection:
-            messagebox.showinfo("Selecciona una línea", "Selecciona una línea de tu colección.", parent=self.root)
-            return None
-        card_id, finish = selection[0].rsplit("|", 1)
-        return card_id, finish
+    def change_finish(self):
+        row = self._row(self.inventory_table.currentIndex())
+        if not row:
+            set_widget_text(self.status, 'Select a collection row.')
+            return
+        new_finish = 'Foil' if row['finish'] == 'Normal' else 'Normal'
+        card = self.store.get_card(row['card_id'])
+        available = 'foil_available' if new_finish == 'Foil' else 'nonfoil_available'
+        if not card or not card[available]:
+            show_information(self, 'Finish unavailable', 'This printing does not come in that finish.')
+            return
+        quantity, accepted = QInputDialog.getInt(self, tr('Change finish'), tr(f'How many copies of {row['display_name'] or row['name']} will change from {row['finish']} a {new_finish}?'), 1, 1, row['quantity'])
+        if not accepted:
+            return
+        try:
+            self.store.change_finish(row['card_id'], row['finish'], new_finish, quantity)
+        except Exception as error:
+            show_warning(self, 'Could not change finish', str(error))
+            return
+        self.refresh_inventory()
+        set_widget_text(self.status, f'Finish changed for {quantity} copies.')
 
-    def adjust_selected(self, change: int):
-        key = self._selected_inventory_key()
-        if key:
-            self.store.adjust_card(*key, change)
+    def remove(self):
+        row = self._row(self.inventory_table.currentIndex())
+        if not row:
+            return
+        if show_question(self, 'Delete row', f'Remove all copies of {row['name']}?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            try:
+                self.store.remove_card(row['card_id'], row['finish'])
+            except ValueError as error:
+                show_warning(self, 'Copies reserved', str(error))
+                return
             self.refresh_inventory()
 
-    def remove_selected(self):
-        key = self._selected_inventory_key()
-        if key:
-            self.store.remove_card(*key)
-            self.refresh_inventory()
-
-    def _export_rows(self):
+    def clear_inventory(self):
         rows = self.store.inventory()
         if not rows:
-            messagebox.showinfo("Colección vacía", "Añade cartas antes de exportar.", parent=self.root)
-            return None
-        return rows
-
-    def _export_plain(self):
-        rows = self._export_rows()
-        if rows is None:
+            show_information(self, 'Collection', 'There are no collection copies to remove.')
             return
-        output_name = filedialog.asksaveasfilename(
-            parent=self.root,
-            title="Exportar colección como texto",
-            defaultextension=".txt",
-            initialfile="mtg_collection.txt",
-            filetypes=(("Texto", "*.txt"), ("Todos los archivos", "*.*")),
-        )
-        if not output_name:
+        answer = show_question(self, 'Clear the entire collection', 'All physical copies will be removed from the collection. The downloaded card catalog and images will stay untouched. Cards assigned to decks will remain as gray proxies; decks will not be deleted. Continue?', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        if answer != QMessageBox.StandardButton.Yes:
             return
-        export_plain_text(rows, Path(output_name))
-        self.status_var.set(f"Exportación TXT guardada: {output_name}")
+        total = self.deck_store.clear_inventory()
+        self.refresh_inventory()
+        if self.deck_panel.current_id is None:
+            self.deck_panel.refresh_overview()
+        else:
+            self.deck_panel.refresh_detail()
+        set_widget_text(self.status, tr('Removed {count} collection copies. Deck assignments are now proxies.').format(count=total))
 
-    def _export_mtga(self):
-        rows = self._export_rows()
-        if rows is None:
+    def correct_inventory_printing(self):
+        row = self._row(self.inventory_table.currentIndex())
+        if not row:
+            set_widget_text(self.status, 'Select a collection row.')
             return
-        output_name = filedialog.asksaveasfilename(
-            parent=self.root,
-            title="Exportar lista para MTG Arena",
-            defaultextension=".txt",
-            initialfile="mtga_collection.txt",
-            filetypes=(("Lista de mazo MTGA", "*.txt"), ("Todos los archivos", "*.*")),
-        )
-        if not output_name:
+        dialog = InventoryPrintingDialog(self.store, row['finish'], self)
+        dialog.search.setText(row['display_name'] or row['name'])
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.card_id:
             return
-        export_mtga(rows, Path(output_name))
-        self.status_var.set("MTGA no conserva el acabado foil; las cantidades se exportaron combinadas")
+        if dialog.card_id == row['card_id']:
+            return
+        reserved = self.store.reserved_quantity(row['card_id'], row['finish'])
+        if reserved and show_question(self, 'Update card in decks', tr('{count} copies are assigned to decks. They will also be changed to the selected printing. Continue?').format(count=reserved), QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            quantity = self.store.replace_inventory_printing(row['card_id'], row['finish'], dialog.card_id)
+        except ValueError as error:
+            show_warning(self, 'Could not correct the printing', str(error))
+            return
+        self.refresh_inventory()
+        if self.deck_panel.current_id is None:
+            self.deck_panel.refresh_overview()
+        else:
+            self.deck_panel.refresh_detail()
+        set_widget_text(self.status, tr('Printing corrected for {count} copies.').format(count=quantity))
 
-    def _open_import_dialog(self):
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Importar colección")
-        dialog.transient(self.root)
-        dialog.resizable(True, False)
-        dialog.grab_set()
-
-        content = ttk.Frame(dialog, padding=18)
-        content.grid(row=0, column=0, sticky="nsew")
-        ttk.Label(content, text="Pega una lista o selecciona un archivo .txt.").grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 8)
-        )
-        text = tk.Text(content, width=72, height=18, wrap="word", undo=True,
-                       background="#ffffff", foreground="#1f3231", insertbackground="#1f3231")
-        text.grid(row=1, column=0, columnspan=3, sticky="nsew")
-
-        def from_file():
-            input_name = filedialog.askopenfilename(
-                parent=dialog,
-                title="Seleccionar lista de colección",
-                defaultextension=".txt",
-                filetypes=(("Texto", "*.txt"), ("Todos los archivos", "*.*")),
-            )
-            if not input_name:
-                return
-            try:
-                source = Path(input_name).read_text(encoding="utf-8-sig")
-            except (OSError, UnicodeDecodeError) as error:
-                messagebox.showerror("No se pudo leer el archivo", str(error), parent=dialog)
-                return
-            text.delete("1.0", "end")
-            text.insert("1.0", source)
-            self.status_var.set(f"Archivo cargado: {Path(input_name).name}")
-
-        ttk.Button(content, text="Seleccionar .txt", command=from_file).grid(
-            row=2, column=0, sticky="w", pady=(10, 0)
-        )
-
-        def import_text():
-            added, unmatched, recognized = self._import_collection_text(text.get("1.0", "end"))
-            self.refresh_inventory()
-            if unmatched:
-                details = "\n".join(unmatched[:12])
-                if len(unmatched) > 12:
-                    details += f"\n… y {len(unmatched) - 12} más"
-                messagebox.showwarning(
-                    "Importación completada con coincidencias pendientes",
-                    f"Se añadieron {added} copias. No se encontraron:\n{details}",
-                    parent=dialog,
-                )
+    def import_dialog(self):
+        dialog = ImportSourceDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        source = dialog.source_text()
+        if dialog.target == 'deck':
+            suggested_name = dialog.file_path.stem if dialog.file_path else 'Imported deck'
+            self.deck_panel.import_deck_source(source, suggested_name)
+            return
+        try:
+            is_json = source.lstrip().startswith('{')
+            if is_json:
+                added, unmatched = import_collection_text(self.store, source)
+                format_name = 'archivo de la app'
             else:
-                messagebox.showinfo("Importación completada", f"Se añadieron {added} copias.", parent=dialog)
-            self.status_var.set(f"Importado formato {recognized}: {added} copias")
-            dialog.destroy()
-
-        ttk.Button(content, text="Importar texto", command=import_text).grid(
-            row=2, column=1, sticky="e", pady=(10, 0), padx=(8, 0)
-        )
-        ttk.Button(content, text="Cerrar", command=dialog.destroy).grid(
-            row=2, column=2, sticky="e", pady=(10, 0), padx=(8, 0)
-        )
-
-        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
-        dialog.bind("<Escape>", lambda _event: dialog.destroy())
-        dialog.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_height()) // 2
-        dialog.geometry(f"+{max(x, 0)}+{max(y, 0)}")
-
-    def _detect_import_format(self, lines: list[str]) -> str:
-        for line in lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.lower() == "deck":
-                return "MTGA"
-            if re.search(r"^\d+(?:x)?\s+.+\s\([^)]+\)\s*[^\s]*", stripped, re.IGNORECASE):
-                return "MTGA"
-        return "Texto plano"
-
-    def _parse_import_line(self, line: str, mtga: bool):
-        match = re.match(r"^\s*(\d+)\s*(?:x)?\s+(.+?)\s*$", line, re.IGNORECASE)
-        if not match:
-            return None
-        quantity = int(match.group(1))
-        remainder = match.group(2).strip()
-        set_code = ""
-        collector_number = ""
-        if mtga:
-            arena_match = re.match(r"^(.+?)\s+\(([A-Za-z0-9_-]+)\)\s*(\d+[A-Za-z0-9_-]*)?(?:\s+.*)?$", remainder)
-            if arena_match:
-                remainder = arena_match.group(1).strip()
-                set_code = arena_match.group(2).strip().upper()
-                collector_number = (arena_match.group(3) or "").strip()
-        return quantity, remainder, set_code, collector_number
-
-    def _import_collection_text(self, source: str):
-        lines = [line.strip() for line in source.splitlines() if line.strip()]
-        format_name = self._detect_import_format(lines)
-        mtga = format_name == "MTGA"
-        grouped = {}
-        unmatched = []
-
-        for line in lines:
-            if line.lower() in {"deck", "sideboard", "mainboard", "commander"}:
-                continue
-            parsed = self._parse_import_line(line, mtga)
-            if not parsed:
-                continue
-            quantity, name, set_code, collector_number = parsed
-            card = self.store.find_import_card(name, set_code, collector_number)
-            if not card:
-                unmatched.append(line)
-                continue
-            finish = "Normal" if card["nonfoil_available"] else "Foil" if card["foil_available"] else ""
-            if not finish:
-                unmatched.append(f"{line} (sin acabado disponible)")
-                continue
-            key = (card["card_id"], finish)
-            grouped[key] = grouped.get(key, 0) + quantity
-
-        added = 0
-        with self.store.connection:
-            for (card_id, finish), quantity in grouped.items():
-                self.store.connection.execute(
-                    """
-                    INSERT INTO inventory(card_id, finish, quantity) VALUES (?, ?, ?)
-                    ON CONFLICT(card_id, finish) DO UPDATE SET quantity = quantity + excluded.quantity
-                    """,
-                    (card_id, finish, quantity),
-                )
-                added += quantity
-        return added, unmatched, format_name
-
-    def close(self):
-        if self._catalog_update_running or self._image_download_running:
-            self._close_requested = True
-            if self._image_cancel_event:
-                self._image_cancel_event.set()
-            self.status_var.set("Terminando tareas en curso antes de cerrar…")
-            self.update_button.configure(state="disabled")
+                added, unmatched, format_name = import_collection(self.store, source)
+        except Exception as error:
+            show_warning(self, 'Import error', str(error))
             return
-        self._finalize_close()
+        self.refresh_inventory()
+        set_widget_text(self.status, tr('{format} import: {count} copies added.').format(format=format_name, count=added))
+        if unmatched:
+            details = '\n'.join(unmatched[:12])
+            if len(unmatched) > 12:
+                details += f'\n… y {len(unmatched) - 12} more'
+            show_warning(self, 'Partial import', tr('Added {count} copies. Lines not imported:\n{details}').format(count=added, details=details))
+        else:
+            show_information(self, 'Import', tr('Added {count} copies.').format(count=added))
 
-    def _try_finalize_close(self):
-        if self._close_requested and not self._catalog_update_running and not self._image_download_running:
-            self._finalize_close()
+    def export_dialog(self):
+        rows = self.store.inventory()
+        if not rows:
+            set_widget_text(self.status, 'The collection is empty.')
+            return
+        plain = ''.join((f'{row['quantity']} {row['name']}\n' for row in rows))
+        grouped = {}
+        for row in rows:
+            key = (row['name'], row['set_code'], row['collector_number'])
+            grouped[key] = grouped.get(key, 0) + row['quantity']
+        arena_lines = ['Deck']
+        for (name, set_code, collector_number), quantity in grouped.items():
+            line = f'{quantity} {name}'
+            if set_code and collector_number:
+                line += f' ({set_code}) {collector_number}'
+            arena_lines.append(line)
+        options = [{'label': 'Plain text', 'content': plain, 'filename': 'mtg_collection.txt', 'suffix': '.txt', 'file_filter': 'Text (*.txt);;All files (*)', 'description': 'Simple text format, useful for sharing a list.'}, {'label': 'MTG Arena', 'content': '\n'.join(arena_lines) + '\n', 'filename': 'mtga_collection.txt', 'suffix': '.txt', 'file_filter': 'MTG Arena text (*.txt);;All files (*)', 'description': 'MTG Arena format with a Deck header and set/collector number.'}, {'label': 'App file', 'content': export_collection_text(self.store), 'filename': 'collection.mtgcollection.json', 'suffix': '.mtgcollection.json', 'file_filter': 'MTG collection (*.mtgcollection.json);;JSON (*.json)', 'description': 'App-only format; preserves finishes, printings, and other details.'}]
+        dialog = ExportPreviewDialog(self, 'Export collection', 'Copia o guarda tu Collection.', options)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            if dialog.result_action == 'save':
+                set_widget_text(self.status, f'Export saved: {dialog.saved_path.name}')
+            elif dialog.result_action == 'copy':
+                set_widget_text(self.status, 'List copied to clipboard.')
 
-    def _finalize_close(self):
+    def closeEvent(self, event):
+        if getattr(self, '_store_closed', False):
+            event.accept()
+            return
+        if self._scanner is not None and (not self._scanner.close()):
+            event.ignore()
+            return
+        self.preview_timer.stop()
+        self.preview_cancel.set()
+        self._save_ui_state()
+        if self.tasks:
+            self.closing = True
+            if self.image_cancel:
+                self.image_cancel.set()
+            self.update_cancel.set()
+            set_widget_text(self.status, 'Finishing tasks before closing…')
+            self.update_button.setEnabled(False)
+            event.ignore()
+            return
+        self.closing = True
+        self._alignment_timer.stop()
+        self.deck_panel.shutdown()
+        self.thumb_loader.stop()
         self.store.close()
-        self.root.destroy()
-
+        self._store_closed = True
+        if self._pending_update:
+            app = QApplication.instance()
+            if app is not None:
+                app.aboutToQuit.connect(self._launch_pending_update)
+        event.accept()
 
 def main():
-    root = tk.Tk()
-    TrackerApp(root)
-    root.mainloop()
-
-
-if __name__ == "__main__":
-    main()
+    app = QApplication(sys.argv)
+    app.setApplicationName('MTG Card Collection Tracker')
+    app.setStyle('Fusion')
+    window = TrackerWindow()
+    window.showMaximized()
+    return app.exec()
+if __name__ == '__main__':
+    raise SystemExit(main())

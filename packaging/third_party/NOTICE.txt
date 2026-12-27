@@ -1,0 +1,8 @@
+Tesseract OCR
+Copyright 1988-1995 Hewlett Packard Company
+Copyright 2006-2026 Tesseract contributors
+Licensed under the Apache License, Version 2.0.
+https://github.com/tesseract-ocr/tesseract
+
+The Windows installer includes the upstream Tesseract Windows distribution.
+Its accompanying license files and third-party notices are installed with it.

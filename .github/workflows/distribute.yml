@@ -1,0 +1,127 @@
+name: Build and publish installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the installers as a public GitHub Release
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements-build.txt
+      - name: Run test suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .venv/bin/python -m unittest discover -s tests
+      - name: Build Debian installer
+        run: |
+          ./build_linux.sh
+          ./packaging/linux/build_deb.sh
+      - id: release
+        name: Read release version
+        run: |
+          echo "version=$(.venv/bin/python -c 'from app_version import VERSION; print(VERSION)')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-installer
+          path: release/linux/mtg-collection-tracker_amd64.deb
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run test suite
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: .\.venv\Scripts\python.exe -m unittest discover -s tests
+      - name: Build Windows application
+        shell: pwsh
+        run: .\build_windows.ps1
+      - name: Prepare bundled OCR
+        shell: pwsh
+        run: .\packaging\windows\prepare_tesseract.ps1
+      - name: Create Windows installer
+        shell: pwsh
+        run: |
+          $Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $Iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $Version = & .\.venv\Scripts\python.exe -c "from app_version import VERSION; print(VERSION)"
+          & $Iscc "/DAppVersion=$Version" packaging\windows\installer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: release/windows/MTG-Collection-Tracker-Setup.exe
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    if: ${{ inputs.publish }}
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: installers
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.linux.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh repo view "$RELEASE_REPO" --json isPrivate --jq .isPrivate)" = false || {
+            echo "The repository must be public before publishing."; exit 1;
+          }
+          if gh release view "v$VERSION" --repo "$RELEASE_REPO" >/dev/null 2>&1; then
+            echo "This release already exists. Increment VERSION before publishing."
+            exit 1
+          fi
+          gh release create "v$VERSION" --repo "$RELEASE_REPO" \
+            --target "$GITHUB_SHA" \
+            --title "MTG Collection Tracker $VERSION" --notes-file packaging/release_notes.md \
+            installers/MTG-Collection-Tracker-Setup.exe installers/mtg-collection-tracker_amd64.deb

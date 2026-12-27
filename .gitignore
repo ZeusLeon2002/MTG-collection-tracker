@@ -132,4 +132,11 @@ dmypy.json
 .idea/
 collection_tracker.sqlite3
 collection_tracker.sqlite3-journal
+*.sqlite3
+*.sqlite3-*
+*.pre-migration-*.sqlite3
+visual_index.sqlite3*
 images/cache/
+price_data/*.csv
+
+release/

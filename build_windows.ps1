@@ -8,9 +8,7 @@ if (-not (Test-Path $Python)) {
 }
 
 $IconPath = Join-Path $ProjectRoot "assets\app_icon.ico"
-$IconPngPath = Join-Path $ProjectRoot "assets\app_icon.png"
-$IconData = "{0};assets" -f $IconPngPath
-$IconIcoData = "{0};assets" -f $IconPath
+$AssetsData = "{0};assets" -f (Join-Path $ProjectRoot "assets")
 $EntryPoint = Join-Path $ProjectRoot "main.py"
 
 Push-Location $ProjectRoot
@@ -22,8 +20,7 @@ try {
         --windowed `
         --name "MTG Collection Tracker" `
         --icon $IconPath `
-        --add-data $IconData `
-        --add-data $IconIcoData `
+        --add-data $AssetsData `
         $EntryPoint
 
     if ($LASTEXITCODE -ne 0) {
