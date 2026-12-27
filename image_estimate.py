@@ -2,13 +2,14 @@
 import os
 import re
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 _FILE = re.compile('^([0-9a-f-]{36})(?:\\.(small|large))?\\.(jpg|webp|png)$', re.I)
 _DEFAULT_THUMB_BYTES = 20000
 
 def estimate_images(database, folder, languages=None):
     uri = Path(database).resolve().as_uri() + '?mode=ro'
-    with sqlite3.connect(uri, uri=True, timeout=5) as db:
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
         selected_languages = {str(language).strip().lower() for language in languages} if languages is not None else None
         if selected_languages is None:
             rows = db.execute('SELECT card_id FROM cards')
