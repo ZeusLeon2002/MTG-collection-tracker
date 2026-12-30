@@ -41,7 +41,7 @@ class DeckStore:
             self.db.execute('UPDATE decks SET name=?,format=?,notes=? WHERE id=?', (name, format_key, notes, deck_id))
         return deck_id
 
-    def create_deck_from_plan(self, name, format_key, notes, entries):
+    def create_deck_from_plan(self, name, format_key, notes, entries, active=True):
         """Create a deck and its planned rows atomically."""
         name = name.strip()
         if not name or format_key not in FORMATS:
@@ -63,9 +63,14 @@ class DeckStore:
                     physical_totals[key] = physical_totals.get(key, 0) + quantity
                 normalized.append((card_id, finish, section, int(proxy), quantity))
             for key, quantity in physical_totals.items():
-                if quantity > self.available(*key):
-                    raise ValueError('Not enough available copies to import the complete deck.')
-            cursor = self.db.execute('INSERT INTO decks(name,format,notes) VALUES (?,?,?)', (name, format_key, notes))
+                if active:
+                    if quantity > self.available(*key):
+                        raise ValueError('Not enough available copies to import the complete deck.')
+                else:
+                    stock = self.db.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', key).fetchone()
+                    if not stock or quantity > stock['quantity']:
+                        raise ValueError('The inactive deck requests more physical copies than exist in the collection.')
+            cursor = self.db.execute('INSERT INTO decks(name,format,notes,active) VALUES (?,?,?,?)', (name, format_key, notes, int(active)))
             deck_id = cursor.lastrowid
             for card_id, finish, section, proxy, quantity in normalized:
                 self.db.execute('''
@@ -74,12 +79,138 @@ class DeckStore:
                     ON CONFLICT(deck_id, card_id, finish, section, proxy)
                     DO UPDATE SET quantity=quantity+excluded.quantity
                 ''', (deck_id, card_id, finish, section, proxy, quantity))
+            self.sync_copy_assignments()
         return deck_id
 
     def delete_deck(self, deck_id):
         with self.db:
             self.db.execute('DELETE FROM deck_cards WHERE deck_id=?', (deck_id,))
             self.db.execute('DELETE FROM decks WHERE id=?', (deck_id,))
+
+    def activation_conflicts(self, deck_id):
+        """Return physical shortages and active decks that currently use these printings."""
+        wanted = {}
+        for row in self.db.execute('SELECT card_id,finish,SUM(quantity) AS quantity FROM deck_cards WHERE deck_id=? AND proxy=0 GROUP BY card_id,finish', (deck_id,)):
+            wanted[(row['card_id'], row['finish'])] = row['quantity']
+        shortages = []
+        blockers = {}
+        for (card_id, finish), quantity in wanted.items():
+            inventory = self.db.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', (card_id, finish)).fetchone()
+            stock = inventory['quantity'] if inventory else 0
+            card = self.store.get_card(card_id)
+            if stock < quantity:
+                shortages.append({'card_id': card_id, 'name': (card['display_name'] or card['name']) if card else card_id,
+                                  'finish': finish, 'required': quantity, 'owned': stock})
+            else:
+                reserved = self.db.execute('''SELECT COALESCE(SUM(dc.quantity),0) FROM deck_cards dc
+                    JOIN decks d ON d.id=dc.deck_id WHERE d.active=1 AND d.id!=? AND dc.card_id=? AND dc.finish=? AND dc.proxy=0''',
+                    (deck_id, card_id, finish)).fetchone()[0]
+                if stock - reserved < quantity:
+                    for row in self.db.execute('''SELECT DISTINCT d.id,d.name FROM decks d JOIN deck_cards dc ON dc.deck_id=d.id
+                        WHERE d.active=1 AND d.id!=? AND dc.card_id=? AND dc.finish=? AND dc.proxy=0''', (deck_id, card_id, finish)):
+                        blockers[row['id']] = row['name']
+        return {'shortages': shortages, 'blockers': blockers}
+
+    def set_active(self, deck_id, active, deactivate_conflicts=False):
+        if not self.deck(deck_id):
+            raise ValueError('Deck does not exist.')
+        if not active:
+            with self.db:
+                self.db.execute('UPDATE decks SET active=0 WHERE id=?', (deck_id,))
+                self.sync_copy_assignments()
+            return {'shortages': [], 'blockers': {}}
+        conflicts = self.activation_conflicts(deck_id)
+        if conflicts['shortages'] or (conflicts['blockers'] and not deactivate_conflicts):
+            return conflicts
+        with self.db:
+            if conflicts['blockers']:
+                ids = tuple(conflicts['blockers'])
+                placeholders = ','.join('?' for _ in ids)
+                self.db.execute(f'UPDATE decks SET active=0 WHERE id IN ({placeholders})', ids)
+            self.db.execute('UPDATE decks SET active=1 WHERE id=?', (deck_id,))
+            self.sync_copy_assignments()
+        return conflicts
+
+    def can_keep_physical(self, deck_id, card_id, finish, quantity):
+        inventory = self.db.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', (card_id, finish)).fetchone()
+        owned = inventory['quantity'] if inventory else 0
+        current = self.db.execute('''SELECT COALESCE(SUM(quantity),0) FROM deck_cards
+            WHERE deck_id=? AND card_id=? AND finish=? AND proxy=0''', (deck_id, card_id, finish)).fetchone()[0]
+        return current + quantity <= owned
+
+    def can_import_inactive(self, plan, missing):
+        wanted = {}
+        for card_id, finish, _section, quantity, _proxy in (*plan, *missing):
+            key = (card_id, finish)
+            wanted[key] = wanted.get(key, 0) + quantity
+        for key, quantity in wanted.items():
+            row = self.db.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', key).fetchone()
+            if not row or quantity > row['quantity']:
+                return False
+        return True
+
+    def keep_physical_and_deactivate(self, deck_id, card_id, finish, section, quantity):
+        deck = self.deck(deck_id)
+        card = self.store.get_card(card_id)
+        if not deck or not card or finish not in ('Normal', 'Foil') or section not in SECTIONS or quantity < 1:
+            raise ValueError('Invalid deck card request.')
+        if not card['foil_available' if finish == 'Foil' else 'nonfoil_available']:
+            raise ValueError('Finish unavailable for this printing')
+        with self.db:
+            self.db.execute('UPDATE decks SET active=0 WHERE id=?', (deck_id,))
+            if not self.can_keep_physical(deck_id, card_id, finish, quantity):
+                raise ValueError('The collection does not contain enough physical copies to keep this deck entry.')
+            self.db.execute('''INSERT INTO deck_cards(deck_id,card_id,finish,section,proxy,quantity) VALUES (?,?,?,?,0,?)
+                ON CONFLICT(deck_id,card_id,finish,section,proxy) DO UPDATE SET quantity=quantity+excluded.quantity''',
+                (deck_id, card_id, finish, section, quantity))
+            self.sync_copy_assignments()
+
+    def sync_copy_assignments(self):
+        """Keep stable physical copy IDs aligned with aggregate physical deck rows."""
+        desired = {
+            (row['deck_id'], row['card_id'], row['finish'], row['section']): row['quantity']
+            for row in self.db.execute('''SELECT dc.deck_id,dc.card_id,dc.finish,dc.section,SUM(dc.quantity) AS quantity
+                FROM deck_cards dc JOIN decks d ON d.id=dc.deck_id WHERE dc.proxy=0 AND d.active=1
+                GROUP BY dc.deck_id,dc.card_id,dc.finish,dc.section''')
+        }
+        existing = {}
+        for row in self.db.execute('''SELECT a.copy_id,a.deck_id,i.card_id,i.finish,a.section FROM deck_copy_assignments a
+            JOIN inventory_copies i ON i.copy_id=a.copy_id ORDER BY a.copy_id'''):
+            group = (row['deck_id'], row['card_id'], row['finish'])
+            existing.setdefault(group, {}).setdefault(row['section'], []).append(row['copy_id'])
+        groups = set(existing) | {(deck_id, card_id, finish) for deck_id, card_id, finish, _section in desired}
+        for group in groups:
+            deck_id, card_id, finish = group
+            old_sections = existing.get(group, {})
+            wanted_by_section = {section: desired.get((deck_id, card_id, finish, section), 0) for section in ('main', 'commander', 'sideboard')}
+            kept = {}
+            excess = []
+            for section, ids in old_sections.items():
+                wanted = wanted_by_section.get(section, 0)
+                kept[section] = ids[:wanted]
+                excess.extend(ids[wanted:])
+            deficits = {section: max(0, wanted - len(kept.get(section, ()))) for section, wanted in wanted_by_section.items()}
+            for section, missing in deficits.items():
+                for _ in range(min(missing, len(excess))):
+                    copy_id = excess.pop(0)
+                    self.db.execute('UPDATE deck_copy_assignments SET section=? WHERE copy_id=?', (section, copy_id))
+                    kept.setdefault(section, []).append(copy_id)
+            if excess:
+                self.db.executemany('DELETE FROM deck_copy_assignments WHERE copy_id=?', ((copy_id,) for copy_id in excess))
+        for key, wanted in desired.items():
+            deck_id, card_id, finish, section = key
+            assigned = self.db.execute('''SELECT COUNT(*) FROM deck_copy_assignments a JOIN inventory_copies i ON i.copy_id=a.copy_id
+                WHERE a.deck_id=? AND i.card_id=? AND i.finish=? AND a.section=?''', key).fetchone()[0]
+            missing = wanted - assigned
+            if missing <= 0:
+                continue
+            copies = [row[0] for row in self.db.execute('''SELECT i.copy_id FROM inventory_copies i
+                WHERE i.card_id=? AND i.finish=? AND NOT EXISTS (SELECT 1 FROM deck_copy_assignments a WHERE a.copy_id=i.copy_id)
+                ORDER BY i.copy_id LIMIT ?''', (card_id, finish, missing))]
+            if len(copies) != missing:
+                raise ValueError('The deck assignment has no matching unassigned physical copies.')
+            self.db.executemany('INSERT INTO deck_copy_assignments(copy_id,deck_id,section) VALUES (?,?,?)',
+                                ((copy_id, deck_id, section) for copy_id in copies))
 
     def cards(self, deck_id):
         return self.db.execute("SELECT d.*, c.name, c.display_name, c.oracle_id, c.lang, c.set_code, c.set_name, c.collector_number, c.rarity, c.color_identity,\n                      c.nonfoil_available, c.foil_available, r.payload\n               FROM deck_cards d JOIN cards c ON c.card_id=d.card_id\n               LEFT JOIN card_rules r ON r.card_id=d.card_id\n               WHERE d.deck_id=? ORDER BY CASE d.section WHEN 'commander' THEN 0 WHEN 'main' THEN 1 ELSE 2 END,\n               c.name COLLATE NOCASE", (deck_id,)).fetchall()
@@ -106,6 +237,8 @@ class DeckStore:
                 else:
                     self.db.execute('UPDATE deck_cards SET proxy=1 WHERE deck_id=? AND card_id=? AND finish=?\n                           AND section=? AND proxy=0', (row['deck_id'], row['card_id'], row['finish'], row['section']))
             self.db.execute('DELETE FROM inventory')
+            self.db.execute('DELETE FROM inventory_profiles')
+            self.db.execute('DELETE FROM inventory_copies')
         return total
 
     def replace_card(self, deck_id, row, card_id, finish, quantity):
@@ -136,9 +269,10 @@ class DeckStore:
             else:
                 self.db.execute('UPDATE deck_cards SET quantity=quantity-? WHERE deck_id=? AND card_id=? AND finish=? AND section=? AND proxy=?', (quantity, *key))
             self.db.execute('INSERT INTO deck_cards(deck_id, card_id, finish, section, proxy, quantity)\n                   VALUES (?, ?, ?, ?, 0, ?)\n                   ON CONFLICT(deck_id, card_id, finish, section, proxy)\n                   DO UPDATE SET quantity=quantity+excluded.quantity', (deck_id, card_id, finish, row['section'], quantity))
+            self.sync_copy_assignments()
 
     def placements(self, card_id, finish, exclude_deck=None):
-        return self.db.execute('SELECT d.*, k.name AS deck_name FROM deck_cards d JOIN decks k ON k.id=d.deck_id\n               WHERE d.card_id=? AND d.finish=? AND d.proxy=0 AND (? IS NULL OR d.deck_id != ?)\n               ORDER BY k.name, d.section', (card_id, finish, exclude_deck, exclude_deck)).fetchall()
+        return self.db.execute('SELECT d.*, k.name AS deck_name FROM deck_cards d JOIN decks k ON k.id=d.deck_id\n               WHERE d.card_id=? AND d.finish=? AND d.proxy=0 AND k.active=1 AND (? IS NULL OR d.deck_id != ?)\n               ORDER BY k.name, d.section', (card_id, finish, exclude_deck, exclude_deck)).fetchall()
 
     def transfer(self, source_key, target_id, section, quantity):
         """Move reserved physical copies between decks in a single transaction."""
@@ -154,6 +288,7 @@ class DeckStore:
             else:
                 self.db.execute('UPDATE deck_cards SET quantity=quantity-? WHERE deck_id=? AND card_id=? AND finish=? AND section=? AND proxy=?', (quantity, *source_key))
             self.db.execute('INSERT INTO deck_cards(deck_id,card_id,finish,section,proxy,quantity) VALUES (?,?,?,?,0,?)\n                   ON CONFLICT(deck_id,card_id,finish,section,proxy) DO UPDATE SET quantity=quantity+excluded.quantity', (target_id, card_id, finish, section, quantity))
+            self.sync_copy_assignments()
 
     def usage(self):
         rows = self.db.execute('SELECT d.card_id, d.finish, d.quantity, d.proxy, k.name FROM deck_cards d\n               JOIN decks k ON k.id=d.deck_id ORDER BY k.name').fetchall()
@@ -164,7 +299,8 @@ class DeckStore:
         return result
 
     def add(self, deck_id, card_id, finish, section, quantity, proxy=False):
-        if not self.deck(deck_id) or not self.store.get_card(card_id):
+        deck = self.deck(deck_id)
+        if not deck or not self.store.get_card(card_id):
             raise ValueError('Deck or printing does not exist')
         if finish not in ('Normal', 'Foil') or section not in SECTIONS or quantity < 1:
             raise ValueError('Invalid finish, section, or quantity')
@@ -172,10 +308,14 @@ class DeckStore:
         if not proxy:
             if not card['foil_available' if finish == 'Foil' else 'nonfoil_available']:
                 raise ValueError('Finish unavailable for this printing')
-            if quantity > self.available(card_id, finish):
-                raise ValueError('Not enough available copies')
+            if deck['active']:
+                if quantity > self.available(card_id, finish):
+                    raise ValueError('Not enough available copies')
+            elif not self.can_keep_physical(deck_id, card_id, finish, quantity):
+                raise ValueError('The inactive deck requests more physical copies than exist in the collection.')
         with self.db:
             self.db.execute('INSERT INTO deck_cards(deck_id,card_id,finish,section,proxy,quantity) VALUES (?,?,?,?,?,?)\n                ON CONFLICT(deck_id,card_id,finish,section,proxy) DO UPDATE SET quantity=quantity+excluded.quantity', (deck_id, card_id, finish, section, int(proxy), quantity))
+            self.sync_copy_assignments()
 
     @staticmethod
     def key(row):
@@ -190,6 +330,7 @@ class DeckStore:
                 self.db.execute('DELETE FROM deck_cards WHERE deck_id=? AND card_id=? AND finish=? AND section=? AND proxy=?', key)
             else:
                 self.db.execute('UPDATE deck_cards SET quantity=quantity-? WHERE deck_id=? AND card_id=? AND finish=? AND section=? AND proxy=?', (quantity, *key))
+            self.sync_copy_assignments()
 
     def move(self, row, section, quantity=None):
         if section not in SECTIONS:
@@ -205,10 +346,12 @@ class DeckStore:
             else:
                 self.db.execute('UPDATE deck_cards SET quantity=quantity-? WHERE deck_id=? AND card_id=? AND finish=? AND section=? AND proxy=?', (quantity, *self.key(row)))
             self.db.execute('INSERT INTO deck_cards(deck_id,card_id,finish,section,proxy,quantity) VALUES (?,?,?,?,?,?)\n                ON CONFLICT(deck_id,card_id,finish,section,proxy) DO UPDATE SET quantity=quantity+excluded.quantity', (row['deck_id'], row['card_id'], row['finish'], section, row['proxy'], quantity))
+            self.sync_copy_assignments()
 
     def reconcile(self):
         """Replace proxies with matching free physical copies, oldest deck first."""
-        rows = self.db.execute('SELECT * FROM deck_cards WHERE proxy=1 ORDER BY deck_id, section, card_id').fetchall()
+        rows = self.db.execute('''SELECT dc.* FROM deck_cards dc JOIN decks d ON d.id=dc.deck_id
+            WHERE dc.proxy=1 AND d.active=1 ORDER BY dc.deck_id, dc.section, dc.card_id''').fetchall()
         changed = False
         with self.db:
             for row in rows:
@@ -222,6 +365,7 @@ class DeckStore:
                     self.db.execute('DELETE FROM deck_cards WHERE deck_id=? AND card_id=? AND finish=? AND section=? AND proxy=?', key)
                 else:
                     self.db.execute('UPDATE deck_cards SET quantity=quantity-? WHERE deck_id=? AND card_id=? AND finish=? AND section=? AND proxy=?', (qty, *key))
+            self.sync_copy_assignments()
         return changed
 
     def save_rules(self, cards):
@@ -244,7 +388,8 @@ class DeckStore:
     def compatible_inventory(self, entries):
         """Return owned, unreserved printings that can satisfy each imported card line."""
         owned = self.store.inventory()
-        reserved = {(row['card_id'], row['finish']): row['quantity'] for row in self.db.execute('SELECT card_id, finish, SUM(quantity) AS quantity FROM deck_cards WHERE proxy=0 GROUP BY card_id, finish')}
+        reserved = {(row['card_id'], row['finish']): row['quantity'] for row in self.db.execute('''SELECT dc.card_id,dc.finish,SUM(dc.quantity) AS quantity
+            FROM deck_cards dc JOIN decks d ON d.id=dc.deck_id WHERE dc.proxy=0 AND d.active=1 GROUP BY dc.card_id,dc.finish''')}
         by_name = {}
         by_oracle = {}
         for row in owned:

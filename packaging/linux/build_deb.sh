@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-version="$(cd "$root" && python3 -c 'from app_version import VERSION; print(VERSION)')"
+version="$(cd "$root" && PYTHONPATH="$root/src" python3 -c 'from app_version import VERSION; print(VERSION)')"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version."; exit 1; }
 glibc_version="$(getconf GNU_LIBC_VERSION | awk '{print $2}')"
 [[ "$glibc_version" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Could not determine the build system's glibc version." >&2; exit 1; }

@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$ProjectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Python = Join-Path $ProjectRoot ".venv\Scripts\python.exe"
 
 if (-not (Test-Path $Python)) {
@@ -9,7 +9,7 @@ if (-not (Test-Path $Python)) {
 
 $IconPath = Join-Path $ProjectRoot "assets\app_icon.ico"
 $AssetsData = "{0};assets" -f (Join-Path $ProjectRoot "assets")
-$EntryPoint = Join-Path $ProjectRoot "main.py"
+$EntryPoint = Join-Path $ProjectRoot "src\main.py"
 
 Push-Location $ProjectRoot
 try {

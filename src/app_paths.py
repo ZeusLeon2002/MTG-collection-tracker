@@ -1,7 +1,8 @@
 import os
 import sys
 from pathlib import Path
-PROJECT_DIR = Path(__file__).resolve().parent
+SOURCE_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = SOURCE_DIR.parent if SOURCE_DIR.name == 'src' else SOURCE_DIR
 RESOURCE_DIR = Path(getattr(sys, '_MEIPASS', PROJECT_DIR))
 if getattr(sys, 'frozen', False):
     if sys.platform == 'win32':

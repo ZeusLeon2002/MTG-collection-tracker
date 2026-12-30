@@ -3,7 +3,7 @@ from threading import Event
 import requests
 from network_status import tracked_request
 from main import SCRYFALL_HEADERS
-FIELDS = ('id', 'name', 'oracle_id', 'type_line', 'oracle_text', 'color_identity', 'legalities', 'keywords', 'cmc', 'card_faces')
+FIELDS = ('id', 'name', 'oracle_id', 'type_line', 'oracle_text', 'color_identity', 'legalities', 'keywords', 'cmc', 'card_faces', 'mana_cost', 'produced_mana', 'all_parts')
 
 def fetch_rules(card_ids: list[str], cancel: Event) -> list[dict]:
     result = []

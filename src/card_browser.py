@@ -4,12 +4,12 @@ import threading
 import time
 from PySide6.QtCore import QEvent, QObject, QRect, QRectF, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QBrush, QColor, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QTextLayout
-from PySide6.QtWidgets import QHBoxLayout, QListView, QListWidget, QListWidgetItem, QStackedWidget, QStyle, QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem, QPushButton, QStackedWidget, QStyle, QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget
 from image_service import load_preview
 from card_skeleton import card_skeleton
 from foil_effect import paint_foil
 from appearance import mono_icon
-from i18n import tr
+from i18n import set_widget_text, tr
 ROW_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 IMAGE_READY_ROLE = ROW_ROLE + 1
 FOIL_INTENSITY = 55
@@ -49,10 +49,16 @@ class CardTileDelegate(QStyledItemDelegate):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         palette = option.palette
         background = palette.color(QPalette.ColorRole.Highlight if selected else QPalette.ColorRole.Base)
         foreground = palette.color(QPalette.ColorRole.HighlightedText if selected else QPalette.ColorRole.Text)
-        painter.setPen(QPen(palette.color(QPalette.ColorRole.Mid), 1))
+        if row.get('missing') and not selected:
+            foreground = palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text)
+        elif row.get('inactive') and not selected:
+            foreground = QColor('#929292')
+        border = palette.color(QPalette.ColorRole.Link) if selected or hovered else palette.color(QPalette.ColorRole.Mid)
+        painter.setPen(QPen(border, 1.5 if selected else 1))
         painter.setBrush(background)
         painter.drawRoundedRect(QRectF(rect), 12, 12)
         image_rect = QRect(rect.center().x() - 58, rect.top() + 8, 116, 162)
@@ -63,6 +69,10 @@ class CardTileDelegate(QStyledItemDelegate):
             if index.data(IMAGE_READY_ROLE) and row.get('finish') == 'Foil' and (not row.get('proxy')):
                 phase = time.monotonic() % 2 / 2 if option.state & QStyle.StateFlag.State_MouseOver else 0.45
                 paint_foil(painter, image_rect, FOIL_INTENSITY, phase, 6)
+        painter.setPen(foreground)
+        if selected:
+            painter.setPen(QPen(border, 2))
+            painter.drawLine(rect.left() + 12, rect.top() + 5, rect.right() - 12, rect.top() + 5)
         painter.setPen(foreground)
         font = option.font
         font.setBold(True)
@@ -78,12 +88,23 @@ class CardTileDelegate(QStyledItemDelegate):
         painter.setFont(font)
         details = tile_details(row)
         if details:
-            painter.drawText(QRect(rect.left() + 6, rect.bottom() - 33, rect.width() - 12, 32), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap, details)
+            status_height = 22 if row.get('status') else 0
+            painter.drawText(QRect(rect.left() + 6, rect.bottom() - 33 - status_height, rect.width() - 12, 32), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap, details)
+        if row.get('status'):
+            painter.setPen(QColor(row.get('status_color') or '#54b879'))
+            font.setBold(True)
+            painter.setFont(font)
+            painter.drawText(QRect(rect.left() + 6, rect.bottom() - 24, rect.width() - 12, 20), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, str(row['status']))
         painter.restore()
 
 def tile_details(row):
     parts = []
-    if 'quantity' in row:
+    if 'owned_quantity' in row:
+        if row['owned_quantity']:
+            parts.append(tr('Owned ×{count}').format(count=row['owned_quantity']))
+        else:
+            parts.append(tr('Missing'))
+    elif 'quantity' in row:
         parts.append(f'×{row['quantity']}')
     if row.get('finish'):
         parts.append(row['finish'])
@@ -232,7 +253,7 @@ class ImageGrid(QListWidget):
             item.setData(ROW_ROLE, row)
             item.setToolTip(tr('\n'.join((str(s) for s in (row.get('display_name') or row.get('name'), tile_details(row)) if s))))
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
-            if row.get('proxy'):
+            if row.get('proxy') or row.get('missing') or row.get('inactive'):
                 item.setForeground(QBrush(QColor('#999999')))
             self.addItem(item)
             card_id = row.get('card_id')
@@ -282,7 +303,7 @@ class ImageGrid(QListWidget):
         if data and pixmap.loadFromData(data):
             for item in self.items_by_id[card_id]:
                 row = item.data(ROW_ROLE)
-                image = QPixmap.fromImage(pixmap.toImage().convertToFormat(QImage.Format.Format_Grayscale8)) if row.get('proxy') else pixmap
+                image = QPixmap.fromImage(pixmap.toImage().convertToFormat(QImage.Format.Format_Grayscale8)) if row.get('proxy') or row.get('missing') else pixmap
                 icon = QIcon(image.scaled(self.iconSize(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
                 item.setIcon(icon)
                 item.setData(IMAGE_READY_ROLE, True)
@@ -294,22 +315,49 @@ class ImageGrid(QListWidget):
 
 class CardBrowser(QWidget):
     """Keep the table selection as the source of truth in both views."""
+    empty_action = Signal(str)
 
     def __init__(self, table, loader, parent=None):
         super().__init__(parent)
         self.table = table
         self.theme = 'dark'
+        self.grid_mode = False
+        self.empty_title = 'No cards to display'
+        self.empty_detail = 'Try changing your search or filters.'
+        self.filtered_empty_title = 'No cards match these filters'
+        self.filtered_empty_detail = 'Clear a filter or try a different search.'
         self.grid = ImageGrid(loader)
         self.stack = QStackedWidget()
         self.stack.addWidget(table)
         self.stack.addWidget(self.grid)
+        empty = QWidget()
+        empty_layout = QVBoxLayout(empty)
+        empty_layout.addStretch(1)
+        self.empty_icon = QLabel('✧')
+        self.empty_icon.setObjectName('emptyIcon')
+        self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_title_label = QLabel()
+        self.empty_title_label.setObjectName('emptyTitle')
+        self.empty_title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_detail_label = QLabel()
+        self.empty_detail_label.setObjectName('emptyDetail')
+        self.empty_detail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_detail_label.setWordWrap(True)
+        empty_layout.addWidget(self.empty_icon)
+        empty_layout.addWidget(self.empty_title_label)
+        empty_layout.addWidget(self.empty_detail_label)
+        self.empty_actions_layout = QHBoxLayout()
+        self.empty_actions_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        empty_layout.addLayout(self.empty_actions_layout)
+        empty_layout.addStretch(1)
+        self.stack.addWidget(empty)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         buttons = QHBoxLayout()
         buttons.addStretch()
         self.view_button = QToolButton()
         self.view_button.setIconSize(QSize(20, 20))
-        self.view_button.clicked.connect(lambda: self.set_mode(self.stack.currentIndex() == 0))
+        self.view_button.clicked.connect(lambda: self.set_mode(not self.grid_mode))
         buttons.addWidget(self.view_button)
         layout.addLayout(buttons)
         layout.addWidget(self.stack)
@@ -321,23 +369,50 @@ class CardBrowser(QWidget):
         model.rowsRemoved.connect(self.rebuild)
         self.set_mode(False)
 
+    def set_empty_state(self, title, detail, filtered_title='No cards match these filters', filtered_detail='Clear a filter or try a different search.', actions=()):
+        self.empty_title, self.empty_detail = title, detail
+        self.filtered_empty_title, self.filtered_empty_detail = filtered_title, filtered_detail
+        while self.empty_actions_layout.count():
+            item = self.empty_actions_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        for text, action_key in actions:
+            action = QPushButton()
+            set_widget_text(action, text)
+            action.setProperty('role', 'primary' if not self.empty_actions_layout.count() else 'quiet')
+            action.clicked.connect(lambda _checked=False, key=action_key: self.empty_action.emit(key))
+            self.empty_actions_layout.addWidget(action)
+        set_widget_text(self.empty_title_label, title)
+        set_widget_text(self.empty_detail_label, detail)
+
     def set_mode(self, grid):
-        self.stack.setCurrentIndex(1 if grid else 0)
+        self.grid_mode = bool(grid)
         self.view_button.setIcon(mono_icon('list' if grid else 'grid', self.theme))
         target = 'list' if grid else 'grid'
         self.view_button.setToolTip(tr(f'Switch to {target}'))
         self.view_button.setAccessibleName(tr(f'Switch to {target}'))
-        if grid:
-            self.rebuild()
+        self.rebuild()
 
     def set_theme(self, mode):
         self.theme = mode
-        self.set_mode(self.stack.currentIndex() == 1)
+        self.set_mode(self.grid_mode)
 
     def rebuild(self, *_args):
-        if self.stack.currentIndex() != 1:
-            return
         model = self.table.model()
+        if model.rowCount() == 0:
+            self.grid.set_rows([])
+            self.stack.setCurrentIndex(2)
+            source_model = model.sourceModel() if hasattr(model, 'sourceModel') else None
+            filtered_out = source_model is not None and source_model.rowCount() > 0
+            title = self.filtered_empty_title if filtered_out else self.empty_title
+            detail = self.filtered_empty_detail if filtered_out else self.empty_detail
+            set_widget_text(self.empty_title_label, title)
+            set_widget_text(self.empty_detail_label, detail)
+            self.empty_actions_layout.parentWidget().setVisible(not filtered_out)
+            return
+        self.stack.setCurrentIndex(1 if self.grid_mode else 0)
+        if not self.grid_mode:
+            return
         rows = []
         for i in range(model.rowCount()):
             row = model.index(i, 0).data(ROW_ROLE)

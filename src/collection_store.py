@@ -1,5 +1,5 @@
 import csv
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import sqlite3
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -9,7 +9,8 @@ IMPORT_NAME_ALIASES = {'detect intrusion': 'Spider-Sense', 'surris, spidersilk i
 MAX_SQLITE_INTEGER = 2**63 - 1
 
 class CollectionStore:
-    SCHEMA_VERSION = 5
+    SCHEMA_VERSION = 7
+    MAX_MIGRATED_INDIVIDUAL_COPIES = 2_000_000
 
     def __init__(self, database_path: Path):
         database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -41,7 +42,32 @@ class CollectionStore:
 
     def _create_schema(self):
         with self.connection:
-            self.connection.executescript("\n                CREATE TABLE IF NOT EXISTS cards (\n                    card_id TEXT PRIMARY KEY,\n                    name TEXT NOT NULL,\n                    display_name TEXT NOT NULL DEFAULT '',\n                    oracle_id TEXT NOT NULL DEFAULT '',\n                    lang TEXT NOT NULL DEFAULT '',\n                    set_code TEXT NOT NULL DEFAULT '',\n                    set_name TEXT NOT NULL DEFAULT '',\n                    collector_number TEXT NOT NULL DEFAULT '',\n                    rarity TEXT NOT NULL DEFAULT '',\n                    nonfoil_available INTEGER NOT NULL DEFAULT 0,\n                    foil_available INTEGER NOT NULL DEFAULT 0,\n                    price_usd REAL,\n                    price_foil_usd REAL,\n                    color_identity TEXT NOT NULL DEFAULT ''\n                );\n                CREATE INDEX IF NOT EXISTS cards_name_idx ON cards(name COLLATE NOCASE);\n                CREATE INDEX IF NOT EXISTS cards_set_idx ON cards(set_code COLLATE NOCASE);\n                CREATE TABLE IF NOT EXISTS inventory (\n                    card_id TEXT NOT NULL,\n                    finish TEXT NOT NULL CHECK (finish IN ('Normal', 'Foil')),\n                    quantity INTEGER NOT NULL CHECK (quantity > 0),\n                    PRIMARY KEY (card_id, finish)\n                );\n                CREATE TABLE IF NOT EXISTS app_meta (\n                    key TEXT PRIMARY KEY,\n                    value TEXT NOT NULL\n                );\n                CREATE TABLE IF NOT EXISTS decks (\n                    id INTEGER PRIMARY KEY,\n                    name TEXT NOT NULL,\n                    format TEXT NOT NULL,\n                    notes TEXT NOT NULL DEFAULT ''\n                );\n                CREATE TABLE IF NOT EXISTS deck_cards (\n                    deck_id INTEGER NOT NULL REFERENCES decks(id) ON DELETE CASCADE,\n                    card_id TEXT NOT NULL,\n                    finish TEXT NOT NULL CHECK (finish IN ('Normal', 'Foil')),\n                    section TEXT NOT NULL CHECK (section IN ('main', 'commander', 'sideboard')),\n                    proxy INTEGER NOT NULL CHECK (proxy IN (0, 1)),\n                    quantity INTEGER NOT NULL CHECK (quantity > 0),\n                    PRIMARY KEY (deck_id, card_id, finish, section, proxy)\n                );\n                CREATE INDEX IF NOT EXISTS deck_cards_card_idx ON deck_cards(card_id, finish, proxy);\n                CREATE TABLE IF NOT EXISTS card_rules (\n                    card_id TEXT PRIMARY KEY,\n                    payload TEXT NOT NULL\n                );\n                ")
+            self.connection.executescript("\n                CREATE TABLE IF NOT EXISTS cards (\n                    card_id TEXT PRIMARY KEY,\n                    name TEXT NOT NULL,\n                    display_name TEXT NOT NULL DEFAULT '',\n                    oracle_id TEXT NOT NULL DEFAULT '',\n                    lang TEXT NOT NULL DEFAULT '',\n                    set_code TEXT NOT NULL DEFAULT '',\n                    set_name TEXT NOT NULL DEFAULT '',\n                    collector_number TEXT NOT NULL DEFAULT '',\n                    rarity TEXT NOT NULL DEFAULT '',\n                    nonfoil_available INTEGER NOT NULL DEFAULT 0,\n                    foil_available INTEGER NOT NULL DEFAULT 0,\n                    price_usd REAL,\n                    price_foil_usd REAL,\n                    color_identity TEXT NOT NULL DEFAULT ''\n                );\n                CREATE INDEX IF NOT EXISTS cards_name_idx ON cards(name COLLATE NOCASE);\n                CREATE INDEX IF NOT EXISTS cards_set_idx ON cards(set_code COLLATE NOCASE);\n                CREATE TABLE IF NOT EXISTS inventory (\n                    card_id TEXT NOT NULL,\n                    finish TEXT NOT NULL CHECK (finish IN ('Normal', 'Foil')),\n                    quantity INTEGER NOT NULL CHECK (quantity > 0),\n                    PRIMARY KEY (card_id, finish)\n                );\n                CREATE TABLE IF NOT EXISTS app_meta (\n                    key TEXT PRIMARY KEY,\n                    value TEXT NOT NULL\n                );\n                CREATE TABLE IF NOT EXISTS decks (\n                    id INTEGER PRIMARY KEY,\n                    name TEXT NOT NULL,\n                    format TEXT NOT NULL,\n                    notes TEXT NOT NULL DEFAULT '',\n                    active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1))\n                );\n                CREATE TABLE IF NOT EXISTS deck_cards (\n                    deck_id INTEGER NOT NULL REFERENCES decks(id) ON DELETE CASCADE,\n                    card_id TEXT NOT NULL,\n                    finish TEXT NOT NULL CHECK (finish IN ('Normal', 'Foil')),\n                    section TEXT NOT NULL CHECK (section IN ('main', 'commander', 'sideboard')),\n                    proxy INTEGER NOT NULL CHECK (proxy IN (0, 1)),\n                    quantity INTEGER NOT NULL CHECK (quantity > 0),\n                    PRIMARY KEY (deck_id, card_id, finish, section, proxy)\n                );\n                CREATE INDEX IF NOT EXISTS deck_cards_card_idx ON deck_cards(card_id, finish, proxy);\n                CREATE TABLE IF NOT EXISTS card_rules (\n                    card_id TEXT PRIMARY KEY,\n                    payload TEXT NOT NULL\n                );\n                CREATE TABLE IF NOT EXISTS inventory_profiles (\n                    card_id TEXT NOT NULL, finish TEXT NOT NULL CHECK (finish IN ('Normal', 'Foil')),\n                    location TEXT NOT NULL DEFAULT '', condition TEXT NOT NULL DEFAULT 'Near Mint', notes TEXT NOT NULL DEFAULT '',\n                    date_added TEXT,\n                    PRIMARY KEY(card_id, finish)\n                );\n                CREATE TABLE IF NOT EXISTS wishlist (\n                    card_id TEXT PRIMARY KEY, quantity INTEGER NOT NULL DEFAULT 1 CHECK(quantity > 0), notes TEXT NOT NULL DEFAULT ''\n                );\n                ")
+            profile_columns = {row[1] for row in self.connection.execute('PRAGMA table_info(inventory_profiles)')}
+            if 'date_added' not in profile_columns:
+                self.connection.execute('ALTER TABLE inventory_profiles ADD COLUMN date_added TEXT')
+            self.connection.executescript('''
+                CREATE TABLE IF NOT EXISTS inventory_copies (
+                    copy_id INTEGER PRIMARY KEY,
+                    card_id TEXT NOT NULL,
+                    finish TEXT NOT NULL CHECK (finish IN ('Normal', 'Foil')),
+                    condition TEXT NOT NULL DEFAULT 'Near Mint',
+                    location TEXT NOT NULL DEFAULT '',
+                    date_added TEXT,
+                    notes TEXT NOT NULL DEFAULT '',
+                    purchase_price REAL
+                );
+                CREATE INDEX IF NOT EXISTS inventory_copies_print_idx ON inventory_copies(card_id, finish, copy_id);
+                CREATE TABLE IF NOT EXISTS deck_copy_assignments (
+                    copy_id INTEGER PRIMARY KEY REFERENCES inventory_copies(copy_id) ON DELETE CASCADE,
+                    deck_id INTEGER NOT NULL REFERENCES decks(id) ON DELETE CASCADE,
+                    section TEXT NOT NULL CHECK (section IN ('main', 'commander', 'sideboard'))
+                );
+                CREATE INDEX IF NOT EXISTS deck_copy_assignments_deck_idx ON deck_copy_assignments(deck_id, section);
+            ''')
+            deck_columns = {row[1] for row in self.connection.execute('PRAGMA table_info(decks)')}
+            if 'active' not in deck_columns:
+                self.connection.execute('ALTER TABLE decks ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1))')
             columns = {row[1] for row in self.connection.execute('PRAGMA table_info(cards)').fetchall()}
             if 'color_identity' not in columns or 'lang' not in columns or 'oracle_id' not in columns or ('display_name' not in columns):
                 self._backup_before_migration()
@@ -58,7 +84,59 @@ class CollectionStore:
             self.connection.execute('CREATE INDEX IF NOT EXISTS cards_display_name_idx ON cards(display_name COLLATE NOCASE)')
             self.connection.execute('CREATE INDEX IF NOT EXISTS cards_oracle_id_idx ON cards(oracle_id)')
             self._create_search_index()
+            self._migrate_inventory_copies()
             self.connection.execute(f'PRAGMA user_version = {self.SCHEMA_VERSION}')
+
+    def _migrate_inventory_copies(self):
+        migrated = self.connection.execute("SELECT 1 FROM app_meta WHERE key='individual_copies_migrated'").fetchone()
+        if migrated:
+            return
+        total = self.connection.execute('SELECT COALESCE(SUM(quantity), 0) FROM inventory').fetchone()[0]
+        if total > self.MAX_MIGRATED_INDIVIDUAL_COPIES:
+            raise RuntimeError(
+                f'This collection has {total:,} copies, above the safe automatic migration limit. '
+                'The original inventory has not been changed.'
+            )
+        if total:
+            self._backup_before_migration()
+        with self.connection:
+            profiles = {(row['card_id'], row['finish']): row for row in self.connection.execute('SELECT * FROM inventory_profiles')}
+            pool = {}
+            batch = []
+            for row in self.connection.execute('SELECT card_id,finish,quantity FROM inventory ORDER BY card_id,finish'):
+                profile = profiles.get((row['card_id'], row['finish']))
+                values = (row['card_id'], row['finish'], profile['condition'] if profile else 'Near Mint',
+                          profile['location'] if profile else '', profile['date_added'] if profile else None,
+                          profile['notes'] if profile else '')
+                for _ in range(row['quantity']):
+                    batch.append(values)
+                    if len(batch) == 10_000:
+                        self.connection.executemany(
+                            'INSERT INTO inventory_copies(card_id,finish,condition,location,date_added,notes) VALUES (?,?,?,?,?,?)', batch)
+                        batch.clear()
+                if batch:
+                    self.connection.executemany(
+                        'INSERT INTO inventory_copies(card_id,finish,condition,location,date_added,notes) VALUES (?,?,?,?,?,?)', batch)
+                    batch.clear()
+                pool[(row['card_id'], row['finish'])] = [item[0] for item in self.connection.execute(
+                    'SELECT copy_id FROM inventory_copies WHERE card_id=? AND finish=? ORDER BY copy_id',
+                    (row['card_id'], row['finish']))]
+            assignments = self.connection.execute('''SELECT deck_id,card_id,finish,section,quantity FROM deck_cards
+                WHERE proxy=0 ORDER BY deck_id,section,card_id,finish''').fetchall()
+            used = {}
+            for row in assignments:
+                key = (row['card_id'], row['finish'])
+                start = used.get(key, 0)
+                end = start + row['quantity']
+                ids = pool.get(key, [])[start:end]
+                if len(ids) != row['quantity']:
+                    raise RuntimeError('A deck reserves more physical copies than the inventory contains; migration stopped safely.')
+                self.connection.executemany(
+                    'INSERT INTO deck_copy_assignments(copy_id,deck_id,section) VALUES (?,?,?)',
+                    ((copy_id, row['deck_id'], row['section']) for copy_id in ids),
+                )
+                used[key] = end
+            self.connection.execute("INSERT INTO app_meta(key,value) VALUES('individual_copies_migrated','1')")
 
     def _create_search_index(self):
         """Use SQLite's trigram FTS index when the bundled SQLite supports it."""
@@ -299,11 +377,104 @@ class CollectionStore:
         available = card['foil_available'] if finish == 'Foil' else card['nonfoil_available']
         if not available:
             raise ValueError(f'This printing is unavailable in the {finish}')
+        self.add_copy_group(card_id, finish, quantity)
+
+    def _insert_copy_rows(self, card_id, finish, quantity, condition='Near Mint', location='', date_added=None, notes='', purchase_price=None):
+        values = (card_id, finish, condition, location, date_added or date.today().isoformat(), notes, purchase_price)
+        remaining = quantity
+        while remaining:
+            count = min(5000, remaining)
+            self.connection.executemany(
+                'INSERT INTO inventory_copies(card_id,finish,condition,location,date_added,notes,purchase_price) VALUES (?,?,?,?,?,?,?)',
+                (values for _ in range(count)),
+            )
+            remaining -= count
+
+    def _sync_inventory_group(self, card_id, finish):
+        quantity = self.connection.execute(
+            'SELECT COUNT(*) FROM inventory_copies WHERE card_id=? AND finish=?', (card_id, finish)
+        ).fetchone()[0]
+        if quantity:
+            self.connection.execute('''INSERT INTO inventory(card_id,finish,quantity) VALUES (?,?,?)
+                ON CONFLICT(card_id,finish) DO UPDATE SET quantity=excluded.quantity''', (card_id, finish, quantity))
+        else:
+            self.connection.execute('DELETE FROM inventory WHERE card_id=? AND finish=?', (card_id, finish))
+            self.connection.execute('DELETE FROM inventory_profiles WHERE card_id=? AND finish=?', (card_id, finish))
+
+    def add_copy_group(self, card_id, finish, quantity, *, condition='Near Mint', location='', date_added=None, notes='', purchase_price=None):
+        if finish not in {'Normal', 'Foil'} or type(quantity) is not int or not 1 <= quantity <= MAX_SQLITE_INTEGER:
+            raise ValueError('A card, quantity, or finish is invalid.')
+        card = self.get_card(card_id)
+        if not card or not card['foil_available' if finish == 'Foil' else 'nonfoil_available']:
+            raise ValueError('The card or finish is unavailable.')
+        current = self.connection.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', (card_id, finish)).fetchone()
+        if current and quantity > MAX_SQLITE_INTEGER - current['quantity']:
+            raise ValueError('The resulting inventory quantity is too large.')
+        try:
+            date_added = date.fromisoformat(date_added).isoformat() if date_added else date.today().isoformat()
+        except (TypeError, ValueError):
+            date_added = date.today().isoformat()
+        if condition not in {'Near Mint', 'Lightly Played', 'Moderately Played', 'Heavily Played', 'Damaged'}:
+            condition = 'Near Mint'
         with self.connection:
-            existing = self.connection.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', (card_id, finish)).fetchone()
-            if existing and existing['quantity'] > MAX_SQLITE_INTEGER - quantity:
-                raise ValueError('The resulting inventory quantity is too large.')
-            self.connection.execute('\n                INSERT INTO inventory(card_id, finish, quantity) VALUES (?, ?, ?)\n                ON CONFLICT(card_id, finish) DO UPDATE SET quantity = quantity + excluded.quantity\n                ', (card_id, finish, quantity))
+            self._insert_copy_rows(card_id, finish, quantity, condition, str(location or '')[:500], date_added, str(notes or '')[:2000], purchase_price)
+            self._sync_inventory_group(card_id, finish)
+            self.ensure_date_added(card_id, finish, date_added)
+
+    def add_copy_records(self, entries):
+        entries = list(entries)
+        totals = {}
+        normalized = []
+        for entry in entries:
+            card_id, finish = entry.get('card_id'), entry.get('finish')
+            card = self.get_card(card_id) if isinstance(card_id, str) else None
+            if not card or finish not in {'Normal', 'Foil'} or not card['foil_available' if finish == 'Foil' else 'nonfoil_available']:
+                continue
+            date_added = entry.get('date_added')
+            if 'date_added' not in entry:
+                date_added = date.today().isoformat()
+            elif date_added:
+                try:
+                    date_added = date.fromisoformat(date_added).isoformat()
+                except (TypeError, ValueError):
+                    date_added = None
+            condition = entry.get('condition', 'Near Mint')
+            if condition not in {'Near Mint', 'Lightly Played', 'Moderately Played', 'Heavily Played', 'Damaged'}:
+                condition = 'Near Mint'
+            purchase_price = entry.get('purchase_price')
+            try:
+                purchase_price = float(Decimal(str(purchase_price))) if purchase_price not in ('', None) else None
+                if purchase_price is not None and purchase_price < 0:
+                    purchase_price = None
+            except (InvalidOperation, TypeError, ValueError):
+                purchase_price = None
+            normalized.append((card_id, finish, condition, str(entry.get('location') or '')[:500], date_added,
+                               str(entry.get('notes') or '')[:2000], purchase_price))
+            key = (card_id, finish)
+            totals[key] = totals.get(key, 0) + 1
+        with self.connection:
+            for (card_id, finish), quantity in totals.items():
+                current = self.connection.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', (card_id, finish)).fetchone()
+                if quantity > MAX_SQLITE_INTEGER - (current['quantity'] if current else 0):
+                    raise ValueError('The resulting inventory quantity is too large.')
+            self.connection.executemany('''INSERT INTO inventory_copies(card_id,finish,condition,location,date_added,notes,purchase_price)
+                VALUES (?,?,?,?,?,?,?)''', normalized)
+            for (card_id, finish), quantity in totals.items():
+                self._sync_inventory_group(card_id, finish)
+                earliest = min((entry[4] for entry in normalized if entry[0] == card_id and entry[1] == finish), default=None)
+                if earliest:
+                    self.ensure_date_added(card_id, finish, earliest)
+
+    def ensure_date_added(self, card_id: str, finish: str, value: str | None=None):
+        """Keep the first known date a printing/finish entered the inventory."""
+        value = value or date.today().isoformat()
+        try:
+            value = date.fromisoformat(value).isoformat()
+        except (TypeError, ValueError):
+            value = date.today().isoformat()
+        self.connection.execute('''INSERT INTO inventory_profiles(card_id,finish,date_added) VALUES (?,?,?)
+            ON CONFLICT(card_id,finish) DO UPDATE SET date_added=COALESCE(NULLIF(inventory_profiles.date_added,''),excluded.date_added)''',
+            (card_id, finish, value))
 
     def add_cards_batch(self, entries):
         """Validate and add a scanner batch in one transaction."""
@@ -320,7 +491,8 @@ class CollectionStore:
                 existing = self.connection.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', (card_id, finish)).fetchone()
                 if quantity > MAX_SQLITE_INTEGER - (existing['quantity'] if existing else 0):
                     raise ValueError('The resulting inventory quantity is too large.')
-            self.connection.executemany('INSERT INTO inventory(card_id, finish, quantity) VALUES (?, ?, ?)\n                   ON CONFLICT(card_id, finish) DO UPDATE SET quantity = quantity + excluded.quantity', entries)
+            for card_id, finish in totals:
+                self.add_copy_group(card_id, finish, totals[(card_id, finish)])
 
     def adjust_card(self, card_id: str, finish: str, change: int):
         current = self.connection.execute('SELECT quantity FROM inventory WHERE card_id = ? AND finish = ?', (card_id, finish)).fetchone()
@@ -332,16 +504,24 @@ class CollectionStore:
         if updated < self.reserved_quantity(card_id, finish):
             raise ValueError('Some copies are reserved in decks. Free them first.')
         with self.connection:
-            if updated <= 0:
-                self.connection.execute('DELETE FROM inventory WHERE card_id = ? AND finish = ?', (card_id, finish))
+            if change > 0:
+                self._insert_copy_rows(card_id, finish, change)
             else:
-                self.connection.execute('UPDATE inventory SET quantity = ? WHERE card_id = ? AND finish = ?', (updated, card_id, finish))
+                copy_ids = [row[0] for row in self.connection.execute('''SELECT i.copy_id FROM inventory_copies i
+                    LEFT JOIN deck_copy_assignments d ON d.copy_id=i.copy_id
+                    WHERE i.card_id=? AND i.finish=? AND d.copy_id IS NULL ORDER BY i.copy_id DESC LIMIT ?''',
+                    (card_id, finish, -change))]
+                if len(copy_ids) != -change:
+                    raise ValueError('Some copies are assigned to decks. Free them first.')
+                self.connection.executemany('DELETE FROM inventory_copies WHERE copy_id=?', ((copy_id,) for copy_id in copy_ids))
+            self._sync_inventory_group(card_id, finish)
 
     def remove_card(self, card_id: str, finish: str):
         if self.reserved_quantity(card_id, finish):
             raise ValueError('Some copies are reserved in decks. Free them first.')
         with self.connection:
-            self.connection.execute('DELETE FROM inventory WHERE card_id = ? AND finish = ?', (card_id, finish))
+            self.connection.execute('DELETE FROM inventory_copies WHERE card_id=? AND finish=?', (card_id, finish))
+            self._sync_inventory_group(card_id, finish)
 
     def change_finish(self, card_id: str, old_finish: str, new_finish: str, quantity: int):
         if old_finish not in {'Normal', 'Foil'} or new_finish not in {'Normal', 'Foil'} or old_finish == new_finish:
@@ -361,11 +541,14 @@ class CollectionStore:
             target = self.connection.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', (card_id, new_finish)).fetchone()
             if quantity > MAX_SQLITE_INTEGER - (target['quantity'] if target else 0):
                 raise ValueError('The resulting inventory quantity is too large.')
-            if quantity == row['quantity']:
-                self.connection.execute('DELETE FROM inventory WHERE card_id = ? AND finish = ?', (card_id, old_finish))
-            else:
-                self.connection.execute('UPDATE inventory SET quantity = quantity - ? WHERE card_id = ? AND finish = ?', (quantity, card_id, old_finish))
-            self.connection.execute('INSERT INTO inventory(card_id, finish, quantity) VALUES (?, ?, ?)\n                ON CONFLICT(card_id, finish) DO UPDATE SET quantity = quantity + excluded.quantity', (card_id, new_finish, quantity))
+            copy_ids = [item[0] for item in self.connection.execute('''SELECT i.copy_id FROM inventory_copies i
+                LEFT JOIN deck_copy_assignments d ON d.copy_id=i.copy_id
+                WHERE i.card_id=? AND i.finish=? AND d.copy_id IS NULL ORDER BY i.copy_id LIMIT ?''', (card_id, old_finish, quantity))]
+            if len(copy_ids) != quantity:
+                raise ValueError('There are not enough unassigned copies to change finish.')
+            self.connection.executemany('UPDATE inventory_copies SET finish=? WHERE copy_id=?', ((new_finish, copy_id) for copy_id in copy_ids))
+            self._sync_inventory_group(card_id, old_finish)
+            self._sync_inventory_group(card_id, new_finish)
 
     def replace_inventory_printing(self, old_card_id: str, finish: str, new_card_id: str):
         """Correct an inventory printing and keep physical deck assignments linked."""
@@ -392,15 +575,87 @@ class CollectionStore:
             for assignment in assignments:
                 self.connection.execute('INSERT INTO deck_cards(deck_id, card_id, finish, section, proxy, quantity)\n                       VALUES (?, ?, ?, ?, 0, ?)\n                       ON CONFLICT(deck_id, card_id, finish, section, proxy)\n                       DO UPDATE SET quantity=quantity+excluded.quantity', (assignment['deck_id'], new_card_id, finish, assignment['section'], assignment['quantity']))
             self.connection.execute('DELETE FROM deck_cards WHERE card_id=? AND finish=? AND proxy=0', (old_card_id, finish))
-            self.connection.execute('DELETE FROM inventory WHERE card_id=? AND finish=?', (old_card_id, finish))
-            self.connection.execute('INSERT INTO inventory(card_id, finish, quantity) VALUES (?, ?, ?)\n                   ON CONFLICT(card_id, finish) DO UPDATE SET quantity=quantity+excluded.quantity', (new_card_id, finish, quantity))
+            self.connection.execute('UPDATE inventory_copies SET card_id=? WHERE card_id=? AND finish=?', (new_card_id, old_card_id, finish))
+            self._sync_inventory_group(old_card_id, finish)
+            self._sync_inventory_group(new_card_id, finish)
         return quantity
 
     def reserved_quantity(self, card_id: str, finish: str) -> int:
-        return self.connection.execute('SELECT COALESCE(SUM(quantity), 0) FROM deck_cards WHERE card_id = ? AND finish = ? AND proxy = 0', (card_id, finish)).fetchone()[0]
+        return self.connection.execute('''SELECT COALESCE(SUM(dc.quantity), 0) FROM deck_cards dc
+            JOIN decks d ON d.id=dc.deck_id WHERE dc.card_id=? AND dc.finish=? AND dc.proxy=0 AND d.active=1''',
+            (card_id, finish)).fetchone()[0]
 
     def inventory(self):
-        return self.connection.execute("\n            SELECT i.card_id, i.finish, i.quantity, c.name, c.display_name, c.oracle_id, c.lang, c.set_code, c.set_name,\n                   c.collector_number, c.color_identity, c.rarity,\n                   CASE WHEN i.finish = 'Foil' THEN c.price_foil_usd ELSE c.price_usd END AS unit_price\n            FROM inventory AS i\n            JOIN cards AS c ON c.card_id = i.card_id\n            ORDER BY c.name COLLATE NOCASE, c.set_code, collector_number, i.finish\n            ").fetchall()
+        return self.connection.execute("""
+            SELECT i.card_id, i.finish, i.quantity, c.name, c.display_name, c.oracle_id, c.lang, c.set_code, c.set_name,
+                   c.collector_number, c.color_identity, c.rarity,
+                   CASE WHEN COUNT(DISTINCT x.location) > 1 THEN 'Multiple' ELSE COALESCE(MAX(x.location), '') END AS location,
+                   CASE WHEN COUNT(DISTINCT x.condition) > 1 THEN 'Multiple' ELSE COALESCE(MAX(x.condition), '') END AS condition,
+                   '' AS notes, COALESCE(MIN(NULLIF(x.date_added, '')), '') AS date_added,
+                   CASE WHEN i.finish = 'Foil' THEN c.price_foil_usd ELSE c.price_usd END AS unit_price
+            FROM inventory i JOIN cards c ON c.card_id=i.card_id
+            LEFT JOIN inventory_copies x ON x.card_id=i.card_id AND x.finish=i.finish
+            GROUP BY i.card_id,i.finish,i.quantity,c.card_id
+            ORDER BY c.name COLLATE NOCASE,c.set_code,c.collector_number,i.finish
+        """).fetchall()
+
+    def copies(self, card_id=None, finish=None):
+        where = []
+        params = []
+        if card_id is not None:
+            where.append('i.card_id=?')
+            params.append(card_id)
+        if finish is not None:
+            where.append('i.finish=?')
+            params.append(finish)
+        clause = ' WHERE ' + ' AND '.join(where) if where else ''
+        return self.connection.execute(f'''SELECT i.copy_id,i.card_id,i.finish,i.condition,i.location,i.date_added,i.notes,i.purchase_price,
+                c.name,c.display_name,c.oracle_id,c.lang,c.set_code,c.set_name,c.collector_number,c.color_identity,c.rarity,
+                CASE WHEN i.finish='Foil' THEN c.price_foil_usd ELSE c.price_usd END AS unit_price,
+                COALESCE(k.name,'') AS assigned_deck,COALESCE(a.section,'') AS assigned_section,
+                CASE WHEN a.copy_id IS NULL THEN '—' ELSE k.name END AS deck_usage,
+                1 AS quantity
+            FROM inventory_copies i JOIN cards c ON c.card_id=i.card_id
+            LEFT JOIN deck_copy_assignments a ON a.copy_id=i.copy_id
+            LEFT JOIN decks k ON k.id=a.deck_id
+            {clause}
+            ORDER BY c.name COLLATE NOCASE,c.set_code,c.collector_number,i.finish,i.copy_id''', params).fetchall()
+
+    def update_copy_details(self, copy_id, *, condition, location, date_added, notes, purchase_price=None):
+        allowed = {'Near Mint', 'Lightly Played', 'Moderately Played', 'Heavily Played', 'Damaged'}
+        if condition not in allowed:
+            raise ValueError('Invalid card condition.')
+        if date_added:
+            try:
+                date_added = date.fromisoformat(date_added.strip()).isoformat()
+            except (TypeError, ValueError, AttributeError) as error:
+                raise ValueError('Enter a valid date in YYYY-MM-DD format.') from error
+        else:
+            date_added = None
+        if purchase_price in ('', None):
+            purchase_price = None
+        else:
+            try:
+                purchase_price = float(Decimal(str(purchase_price)))
+            except (InvalidOperation, ValueError, TypeError) as error:
+                raise ValueError('Purchase price must be a number.') from error
+            if purchase_price < 0:
+                raise ValueError('Purchase price cannot be negative.')
+        with self.connection:
+            cursor = self.connection.execute('''UPDATE inventory_copies SET condition=?,location=?,date_added=?,notes=?,purchase_price=?
+                WHERE copy_id=?''', (condition, str(location or '')[:500], date_added, str(notes or '')[:2000], purchase_price, copy_id))
+            if not cursor.rowcount:
+                raise ValueError('The physical copy no longer exists.')
+
+    def delete_copy(self, copy_id):
+        row = self.connection.execute('SELECT card_id,finish FROM inventory_copies WHERE copy_id=?', (copy_id,)).fetchone()
+        if not row:
+            raise ValueError('The physical copy no longer exists.')
+        if self.connection.execute('SELECT 1 FROM deck_copy_assignments WHERE copy_id=?', (copy_id,)).fetchone():
+            raise ValueError('This copy is assigned to a deck. Remove it from that deck first.')
+        with self.connection:
+            self.connection.execute('DELETE FROM inventory_copies WHERE copy_id=?', (copy_id,))
+            self._sync_inventory_group(row['card_id'], row['finish'])
 
     def close(self):
         self.connection.close()
@@ -485,10 +740,7 @@ def import_collection(store: CollectionStore, source: str):
             raise ValueError(f'The imported quantity for {name} is too large.')
     with store.connection:
         for (card_id, finish), quantity in grouped.items():
-            existing = store.connection.execute('SELECT quantity FROM inventory WHERE card_id=? AND finish=?', (card_id, finish)).fetchone()
-            if quantity > MAX_SQLITE_INTEGER - (existing['quantity'] if existing else 0):
-                raise ValueError('The resulting inventory quantity is too large.')
-            store.connection.execute('INSERT INTO inventory(card_id, finish, quantity) VALUES (?, ?, ?)\n                ON CONFLICT(card_id, finish) DO UPDATE SET quantity = quantity + excluded.quantity', (card_id, finish, quantity))
+            store.add_copy_group(card_id, finish, quantity)
     return (sum(grouped.values()), unmatched, 'MTGA' if mtga else 'Texto plano')
 
 def export_plain_text(rows, output_path: Path):

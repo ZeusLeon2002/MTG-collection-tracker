@@ -7,8 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPersistentModelIndex, QObject, QPoint, QRect, QSortFilterProxyModel, QSize, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QPixmap
-from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox, QCheckBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QGraphicsBlurEffect, QMainWindow, QMenu, QMessageBox, QPushButton, QSpinBox, QSplitter, QTabWidget, QTableView, QToolButton, QInputDialog, QScrollArea, QStyle, QStyleOptionTabWidgetFrame, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QDialogButtonBox, QCheckBox, QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QGraphicsBlurEffect, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QSpinBox, QSplitter, QStackedWidget, QTabWidget, QTableView, QToolButton, QInputDialog, QScrollArea, QStyle, QStyleOptionTabWidgetFrame, QVBoxLayout, QWidget
 from app_paths import APP_DATA_DIR, CATALOG_DIR, DATABASE_PATH, ICON_PATH, IMAGE_CACHE_DIR
+from app_extras import CollectionProgressDialog, CopyDetailsDialog, ExtrasStore, TableToolsDialog, WishlistDialog
 from app_version import VERSION
 from appearance import COLOR_ROLE, ColorDelegate, apply_theme, mono_icon
 from card_viewer import CardViewer, PreviewLabel
@@ -29,6 +30,7 @@ from i18n import get_language, set_language, set_widget_text, show_information, 
 from main import catalog_files, _catalog_timestamp, download_all_images, get_bulk_metadata, update_catalog
 from network_status import network_failed
 from setup_wizard import FirstRunWizard
+from startup_splash import StartupSplash
 from ui_state import decode_state, encode_state
 from update_installer import can_install_deb, launch_install
 from update_service import check_for_update, download_update
@@ -36,7 +38,7 @@ from visual_index import build_index, indexable_count
 ROW_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 SORT_ROLE = ROW_ROLE + 1
 CATALOG_COLUMNS = (('display_name', 'Card'), ('set_code', 'Set'), ('collector_number', 'No.'), ('lang', 'Language'), ('rarity', 'Rarity'), ('color_identity', 'Color'), ('price_usd', 'Regular USD'), ('price_foil_usd', 'Foil USD'), ('deck_usage', 'In decks'))
-INVENTORY_COLUMNS = (('display_name', 'Card'), ('set_code', 'Set'), ('collector_number', 'No.'), ('lang', 'Language'), ('color_identity', 'Color'), ('rarity', 'Rarity'), ('finish', 'Finish'), ('quantity', 'Copies'), ('unit_price', 'Unit price'), ('total', 'Subtotal'), ('deck_usage', 'In decks'))
+INVENTORY_COLUMNS = (('display_name', 'Card'), ('set_code', 'Set'), ('collector_number', 'No.'), ('lang', 'Language'), ('color_identity', 'Color'), ('rarity', 'Rarity'), ('finish', 'Finish'), ('quantity', 'Copies'), ('date_added', 'Date added'), ('location', 'Location'), ('condition', 'Condition'), ('unit_price', 'Unit price'), ('total', 'Subtotal'), ('deck_usage', 'In decks'))
 
 class CardTableModel(QAbstractTableModel):
 
@@ -88,6 +90,10 @@ class CardTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.DisplayRole:
             if key == 'deck_usage':
                 return tr(str(value or ''))
+            if key == 'condition':
+                return tr(str(value or '')) if value else '—'
+            if key == 'date_added':
+                return value or '—'
             if key == 'rarity':
                 return tr(str(value or ''))
             if key in {'price_usd', 'price_foil_usd', 'unit_price', 'total'}:
@@ -133,18 +139,240 @@ class Events(QObject):
     progress = Signal(object)
     indexing = Signal(bool)
 
+
+class CatalogSyncOverlay(QWidget):
+    """Modal visual feedback while the local SQLite catalog is synchronized."""
+
+    def __init__(self, parent, language):
+        super().__init__(parent)
+        self.setObjectName('catalogSyncOverlay')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        root = QVBoxLayout(self)
+        root.addStretch(1)
+        self.card = QFrame(self)
+        self.card.setObjectName('catalogSyncCard')
+        self.card.setMinimumWidth(420)
+        self.card.setMaximumWidth(520)
+        card_layout = QVBoxLayout(self.card)
+        card_layout.setContentsMargins(30, 28, 30, 28)
+        card_layout.setSpacing(14)
+        self.title = QLabel('Synchronizing card catalog')
+        self.title.setObjectName('catalogSyncTitle')
+        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.detail = QLabel('Updating the local card database. The interface will be available again when this finishes.')
+        self.detail.setObjectName('catalogSyncDetail')
+        self.detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.detail.setWordWrap(True)
+        self.detail.setMinimumHeight(52)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(9)
+        card_layout.addWidget(self.title)
+        card_layout.addWidget(self.detail)
+        card_layout.addSpacing(5)
+        card_layout.addWidget(self.progress)
+        root.addWidget(self.card, 0, Qt.AlignmentFlag.AlignHCenter)
+        root.addStretch(1)
+        self.setStyleSheet('''
+            QWidget#catalogSyncOverlay { background: rgba(7, 8, 10, 165); }
+            QFrame#catalogSyncCard { background: #1c1d1f; border: 1px solid #9a7a3d; border-radius: 18px; }
+            QLabel#catalogSyncTitle { color: #f2efe8; font-size: 17px; font-weight: 650; background: transparent; border: 0; }
+            QLabel#catalogSyncDetail { color: #c5c1b9; font-size: 13px; background: transparent; border: 0; }
+            QProgressBar { background: #36383b; border: 0; border-radius: 4px; }
+            QProgressBar::chunk { background: #c6a45f; border-radius: 4px; }
+        ''')
+        translate_tree(self, language)
+
+    def mousePressEvent(self, event):
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        event.accept()
+
+    def keyPressEvent(self, event):
+        event.accept()
+
+
+class CopyListView(QWidget):
+    """Copy-by-copy inventory page embedded in the collection tab."""
+    back_requested = Signal()
+
+    def __init__(self, window, parent=None):
+        super().__init__(parent)
+        self.window = window
+        self.initial_key = None
+        layout = QVBoxLayout(self)
+        header = QHBoxLayout()
+        self.back_button = QPushButton('← Collection')
+        self.back_button.clicked.connect(self.back_requested.emit)
+        header.addWidget(self.back_button)
+        self.title = QLabel('Physical copies')
+        self.title.setObjectName('viewTitle')
+        header.addWidget(self.title, 1)
+        self.count_label = QLabel()
+        self.count_label.setObjectName('status')
+        header.addWidget(self.count_label)
+        self.all_button = QPushButton('Show all copies')
+        self.all_button.clicked.connect(self.show_all_copies)
+        self.all_button.hide()
+        header.addWidget(self.all_button)
+        layout.addLayout(header)
+        self.filters = CardFilters('Filter copies…', self)
+        layout.addWidget(self.filters)
+        self.table, self.model, self.proxy = window._table(INVENTORY_COLUMNS, filterable=True, parent=self)
+        copy_widths = {'display_name': 220, 'set_code': 62, 'collector_number': 72, 'lang': 62,
+                       'color_identity': 52, 'rarity': 68, 'finish': 72, 'quantity': 60,
+                       'date_added': 94, 'location': 110, 'condition': 100,
+                       'unit_price': 84, 'total': 84, 'deck_usage': 130}
+        for column, (key, _label) in enumerate(INVENTORY_COLUMNS):
+            self.table.setColumnWidth(column, copy_widths.get(key, 85))
+        self.browser = CardBrowser(self.table, window.thumb_loader, self)
+        self.browser.set_theme(window.theme)
+        layout.addWidget(self.browser, 1)
+        buttons = QHBoxLayout()
+        self.edit_button = QPushButton('Edit selected copy…')
+        self.edit_button.clicked.connect(self.edit_selected)
+        self.delete_button = QPushButton('Delete selected copy…')
+        self.delete_button.clicked.connect(self.delete_selected)
+        buttons.addWidget(self.edit_button)
+        buttons.addWidget(self.delete_button)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        filter_proxy = self.proxy
+        self.filters.changed.connect(lambda: filter_proxy.set_criteria(self.filters.values()))
+        filter_proxy.set_criteria(self.filters.values())
+        self.filters.set_available_languages(window._available_image_languages())
+        self.browser.set_empty_state(
+            'No physical copies found', 'Add cards to your collection first.',
+            'No copies match these filters', 'Clear a filter or try a different search.',
+        )
+        self.table.doubleClicked.connect(lambda _index: self.edit_selected())
+        self.table.selectionModel().currentRowChanged.connect(self._physical_copy_selected)
+        self.browser.grid.activated.connect(lambda _row: self.edit_selected())
+        self.browser.grid.context_row.connect(self._grid_context_menu)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
+        self.refresh()
+
+    def _physical_copy_selected(self, current, _previous):
+        row = self.window._row(current)
+        if row:
+            self.window._queue_preview(row)
+
+    def set_scope(self, row=None):
+        self.initial_key = (row['card_id'], row['finish']) if isinstance(row, dict) else None
+        self.filters.clear()
+        self.all_button.setVisible(self.initial_key is not None)
+        if isinstance(row, dict):
+            name = row.get('display_name') or row.get('name') or tr('Physical copies')
+            set_code = row.get('set_code', '')
+            collector = row.get('collector_number', '')
+            self.title.setText(f'{name} · {set_code} #{collector} · {tr(row.get("finish", "Normal"))}')
+            self.filters.query.setText(name)
+            self.filters.finish.setCurrentIndex(max(0, self.filters.finish.findData(row.get('finish', ''))))
+        else:
+            set_widget_text(self.title, 'Physical copies')
+        self.refresh()
+
+    def show_all_copies(self):
+        self.set_scope()
+
+    def refresh(self):
+        selected_id = None
+        current = self.table.currentIndex()
+        if current.isValid():
+            row = current.data(ROW_ROLE)
+            selected_id = row.get('copy_id') if row else None
+        rows = []
+        sources = self.window.store.copies(*self.initial_key) if self.initial_key else self.window.store.copies()
+        if self.initial_key:
+            card = self.window.store.get_card(self.initial_key[0])
+            if card:
+                label = card['display_name'] or card['name']
+                set_widget_text(self.title, f'{label} · {card["set_code"]} #{card["collector_number"]} · {tr(self.initial_key[1])}')
+        else:
+            set_widget_text(self.title, 'Physical copies')
+        for source in sources:
+            row = dict(source)
+            row['in_deck'] = bool(row.get('assigned_deck'))
+            row['free_quantity'] = 0 if row['in_deck'] else 1
+            row['total'] = row['unit_price']
+            rows.append(row)
+        self.model.replace(rows)
+        self.count_label.setText(tr('{count} physical copies').format(count=len(rows)))
+        if selected_id is not None:
+            for position, row in enumerate(self.model.rows):
+                if row['copy_id'] == selected_id:
+                    index = self.proxy.mapFromSource(self.model.index(position, 0))
+                    if index.isValid():
+                        self.table.setCurrentIndex(index)
+                        self.table.selectRow(index.row())
+                    break
+
+    def _selected_copy(self):
+        return self.window._row(self.table.currentIndex())
+
+    def _context_menu(self, point):
+        index = self.table.indexAt(point)
+        if not index.isValid():
+            return
+        self.table.setCurrentIndex(index)
+        self.table.selectRow(index.row())
+        row = self.window._row(index)
+        self._show_copy_menu(row, self.table.viewport().mapToGlobal(point))
+
+    def _grid_context_menu(self, row, point):
+        self._show_copy_menu(row, point)
+
+    def _show_copy_menu(self, row, point):
+        if not row:
+            return
+        menu = QMenu(self)
+        menu.addAction('Edit physical copy…', self.edit_selected)
+        delete = menu.addAction('Delete physical copy…', self.delete_selected)
+        delete.setEnabled(not bool(row.get('assigned_deck')))
+        translate_tree(menu, self.window.language)
+        menu.exec(point)
+
+    def edit_selected(self):
+        row = self._selected_copy()
+        if not row:
+            return
+        if CopyDetailsDialog(self.window.store, row, self).exec() == QDialog.DialogCode.Accepted:
+            self.window.refresh_inventory()
+
+    def delete_selected(self):
+        row = self._selected_copy()
+        if not row or row.get('assigned_deck'):
+            return
+        label = row.get('display_name') or row.get('name') or 'this copy'
+        if not show_question(self, 'Delete physical copy', f'Delete this physical copy of {label}?'):
+            return
+        try:
+            self.window.store.delete_copy(row['copy_id'])
+        except ValueError as error:
+            show_warning(self, 'Delete physical copy', str(error))
+            return
+        self.window.refresh_inventory()
+
 class TrackerWindow(QMainWindow):
 
-    def __init__(self, database_path=DATABASE_PATH, catalog_dir=CATALOG_DIR, image_dir=IMAGE_CACHE_DIR, startup=True):
+    def __init__(self, database_path=DATABASE_PATH, catalog_dir=CATALOG_DIR, image_dir=IMAGE_CACHE_DIR, startup=True, startup_splash=None):
         super().__init__()
+        self.startup_splash = startup_splash
+        self._set_startup_progress(8, 'Opening local collection…', 'en')
         self.database_path = Path(database_path)
         self.catalog_dir = Path(catalog_dir)
         self.image_dir = Path(image_dir)
         self.store = CollectionStore(self.database_path)
+        self.extras = ExtrasStore(self.store)
         self.language = self.store.get_preference('language', 'en')
         if self.language not in {'es', 'en'}:
             self.language = 'en'
         set_language(self.language)
+        self._set_startup_progress(28, 'Loading saved preferences…')
         self.deck_store = DeckStore(self.store)
         self.thumb_loader = ThumbnailLoader(self.image_dir, self)
         self.theme = self.store.get_preference('theme', 'dark')
@@ -166,6 +394,8 @@ class TrackerWindow(QMainWindow):
         self._scanner = None
         self._setup_wizard = None
         self._setup_blur_effect = None
+        self._catalog_blur_effect = None
+        self._catalog_sync_overlay = None
         self.image_cancel = None
         self.update_cancel = threading.Event()
         self._pending_update = None
@@ -185,6 +415,7 @@ class TrackerWindow(QMainWindow):
         self.resize(1200, 760)
         self.setMinimumSize(850, 560)
         self._build_ui()
+        self._set_startup_progress(76, 'Preparing the interface…')
         available_languages = self._available_image_languages()
         for filters in (self.catalog_filters, self.inventory_filters, self.deck_panel.card_filters):
             filters.set_available_languages(available_languages)
@@ -196,9 +427,16 @@ class TrackerWindow(QMainWindow):
         self.network_timer.start()
         self._refresh_network_status()
         self.refresh_inventory()
+        self._set_startup_progress(94, 'Finishing startup…')
         self._setup_ui_state()
         if startup:
             QTimer.singleShot(0, self._start_after_first_run_check)
+
+    def _set_startup_progress(self, value, message, language=None):
+        if self.startup_splash is None:
+            return
+        self.startup_splash.set_progress(value, tr(message, language or getattr(self, 'language', 'en')))
+        QApplication.processEvents()
 
     def _build_ui(self):
         central = QWidget()
@@ -207,12 +445,17 @@ class TrackerWindow(QMainWindow):
         layout = QVBoxLayout(central)
         layout.setContentsMargins(18, 16, 18, 12)
         layout.setSpacing(12)
-        header = QHBoxLayout()
+        topbar = QFrame()
+        topbar.setObjectName('topbar')
+        header = QHBoxLayout(topbar)
+        header.setContentsMargins(14, 10, 14, 10)
+        header.setSpacing(8)
         self.logo = QLabel()
         self.logo.setAccessibleName('MTG Card Collection Tracker')
         header.addWidget(self.logo)
         header.addStretch()
         scan = QPushButton('Scan a card…')
+        scan.setProperty('role', 'primary')
         scan.clicked.connect(self.open_scanner)
         header.addWidget(scan)
         self.import_button = QToolButton()
@@ -227,6 +470,17 @@ class TrackerWindow(QMainWindow):
         self.export_button.setToolTip('Export collection')
         self.export_button.clicked.connect(self.export_dialog)
         header.addWidget(self.export_button)
+        self.tools_button = QToolButton()
+        self.tools_button.setText('Tools')
+        self.tools_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        tools_menu = QMenu(self.tools_button)
+        tools_menu.addAction('Physical copies…', self.open_copy_list)
+        tools_menu.addAction('Wishlist and missing cards…', self.open_wishlist)
+        tools_menu.addAction('Set completion…', self.open_collection_progress)
+        tools_menu.addSeparator()
+        tools_menu.addAction('Life and table counters…', self.open_table_tools)
+        self.tools_button.setMenu(tools_menu)
+        header.addWidget(self.tools_button)
         self.summary = QLabel()
         self.summary.setObjectName('summary')
         header.addWidget(self.summary)
@@ -238,7 +492,6 @@ class TrackerWindow(QMainWindow):
         settings_menu.addAction(f'Check for app updates · v{VERSION}…', lambda: self.check_app_update(True))
         settings_menu.addSeparator()
         self.update_button = settings_menu.addAction('Update catalog', lambda: self.update_catalog(force=True))
-        settings_menu.addSeparator()
         settings_menu.addSeparator()
         self.theme_action = settings_menu.addAction('Toggle light / dark theme')
         self.theme_action.setCheckable(True)
@@ -277,8 +530,9 @@ class TrackerWindow(QMainWindow):
         self.settings.setMenu(settings_menu)
         self._refresh_icons()
         header.addWidget(self.settings)
-        layout.addLayout(header)
+        layout.addWidget(topbar)
         self.network_banner = QFrame()
+        self.network_banner.setObjectName('networkBanner')
         banner_layout = QHBoxLayout(self.network_banner)
         banner_layout.setContentsMargins(10, 5, 10, 5)
         message = QLabel('Scryfall is offline. Your collection and saved images are still available.')
@@ -301,11 +555,33 @@ class TrackerWindow(QMainWindow):
         self.catalog_filters.submitted.connect(self.search_catalog)
         search.addWidget(self.catalog_filters, 1)
         button = QPushButton('Search')
+        button.setProperty('role', 'primary')
         button.clicked.connect(self.search_catalog)
         search.addWidget(button)
         cat_layout.addLayout(search)
         self.catalog_table, self.catalog_model, self.catalog_proxy = self._table(CATALOG_COLUMNS)
-        cat_layout.addWidget(self.catalog_table, 1)
+        self.catalog_content = QStackedWidget()
+        self.catalog_content.addWidget(self.catalog_table)
+        catalog_empty = QWidget()
+        catalog_empty_layout = QVBoxLayout(catalog_empty)
+        catalog_empty_layout.addStretch(1)
+        icon = QLabel('⌕')
+        icon.setObjectName('emptyIcon')
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.catalog_empty_title = QLabel('Search the card catalog')
+        self.catalog_empty_title.setObjectName('emptyTitle')
+        self.catalog_empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.catalog_empty_detail = QLabel('Search by card name, set, or collector number to see individual printings.')
+        self.catalog_empty_detail.setObjectName('emptyDetail')
+        self.catalog_empty_detail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.catalog_empty_detail.setWordWrap(True)
+        catalog_empty_layout.addWidget(icon)
+        catalog_empty_layout.addWidget(self.catalog_empty_title)
+        catalog_empty_layout.addWidget(self.catalog_empty_detail)
+        catalog_empty_layout.addStretch(1)
+        self.catalog_content.addWidget(catalog_empty)
+        self.catalog_content.setCurrentIndex(1)
+        cat_layout.addWidget(self.catalog_content, 1)
         self.catalog_more = QPushButton('Load more printings')
         self.catalog_more.clicked.connect(self._load_more_catalog)
         self.catalog_more.hide()
@@ -313,7 +589,11 @@ class TrackerWindow(QMainWindow):
         self.catalog_table.selectionModel().currentRowChanged.connect(self._catalog_selected)
         self.tabs.addTab(catalog, 'Catalog')
         collection = QWidget()
-        inv_layout = QVBoxLayout(collection)
+        collection_layout = QVBoxLayout(collection)
+        self.inventory_pages = QStackedWidget(collection)
+        collection_layout.addWidget(self.inventory_pages)
+        self.collection_page = QWidget()
+        inv_layout = QVBoxLayout(self.collection_page)
         inv_actions = QHBoxLayout()
         self.inventory_filters = CardFilters('Filter collection…')
         self.inv_query = self.inventory_filters.query
@@ -333,11 +613,24 @@ class TrackerWindow(QMainWindow):
         self.inventory_filters.changed.connect(lambda: inventory_filter.set_criteria(self.inventory_filters.values()))
         inventory_filter.set_criteria(self.inventory_filters.values())
         self.inventory_browser = CardBrowser(self.inventory_table, self.thumb_loader)
+        self.inventory_filters.changed.connect(self.inventory_browser.rebuild)
+        self.inventory_browser.set_empty_state(
+            'Your collection is empty', 'Search the catalog, scan a card, or import your collection to get started.',
+            'No cards match these filters', 'Clear a filter or try a different search.',
+            (('Search catalog', 'catalog'), ('Scan a card…', 'scanner'), ('Import collection…', 'import')),
+        )
+        self.inventory_browser.empty_action.connect(self._collection_empty_action)
         inv_layout.addWidget(self.inventory_browser, 1)
         self.inventory_table.selectionModel().currentRowChanged.connect(self._inventory_selected)
+        self.inventory_table.doubleClicked.connect(lambda _index: self.open_copy_list(self._row(self.inventory_table.currentIndex())))
         self._install_card_menu(self.catalog_table, 'catalog')
         self._install_card_menu(self.inventory_table, 'inventory')
         self.inventory_browser.grid.context_row.connect(lambda row, point: self._card_menu(row, point, 'inventory'))
+        self.inventory_browser.grid.activated.connect(lambda row: self.open_copy_list(row))
+        self.inventory_pages.addWidget(self.collection_page)
+        self.copy_view = CopyListView(self, self.inventory_pages)
+        self.copy_view.back_requested.connect(self._show_collection_page)
+        self.inventory_pages.addWidget(self.copy_view)
         self.tabs.addTab(collection, 'My collection')
         self.deck_panel = DeckPanel(self.store, self.thumb_loader)
         self.deck_panel.preview.connect(self._deck_preview)
@@ -376,8 +669,10 @@ class TrackerWindow(QMainWindow):
         form.addRow('Finish', self.finish)
         form.addRow('Quantity', self.quantity)
         add = QPushButton('Add to collection')
+        add.setProperty('role', 'primary')
         add.clicked.connect(self.add_selected)
         form.addRow(add)
+        self.add_box.hide()
         side.addWidget(self.add_box)
         side.addStretch()
         split.addWidget(preview_sidebar)
@@ -386,6 +681,7 @@ class TrackerWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._tab_changed)
         footer = QHBoxLayout()
         self.status = QLabel('Ready')
+        self.status.setObjectName('status')
         self.status.setWordWrap(True)
         footer.addWidget(self.status, 1)
         self.download_indicator = DownloadIndicator(self)
@@ -417,19 +713,31 @@ class TrackerWindow(QMainWindow):
             self.deck_panel.refresh_detail()
         translate_tree(self, self.language)
 
-    def _table(self, columns, filterable=False):
-        source = CardTableModel(columns, self)
-        proxy = CardFilterProxy(self) if filterable else QSortFilterProxyModel(self)
+    def _collection_empty_action(self, action):
+        if action == 'catalog':
+            self.tabs.setCurrentIndex(0)
+            self.catalog_filters.query.setFocus()
+        elif action == 'scanner':
+            self.open_scanner()
+        elif action == 'import':
+            self.import_dialog()
+
+    def _table(self, columns, filterable=False, parent=None):
+        owner = parent or self
+        source = CardTableModel(columns, owner)
+        proxy = CardFilterProxy(owner) if filterable else QSortFilterProxyModel(owner)
         proxy.setSourceModel(source)
         proxy.setSortRole(SORT_ROLE)
         proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        table = QTableView()
+        table = QTableView(owner)
         table.setModel(proxy)
         table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
         table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         table.setAlternatingRowColors(True)
         table.setSortingEnabled(True)
+        table.setShowGrid(False)
+        table.verticalHeader().setDefaultSectionSize(39)
         table.verticalHeader().hide()
         header = table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
@@ -438,7 +746,7 @@ class TrackerWindow(QMainWindow):
         header.setMinimumSectionSize(48)
         header.setDefaultSectionSize(105)
         for column, (key, _title) in enumerate(columns):
-            table.setColumnWidth(column, 300 if key in {'name', 'display_name'} else 88 if key == 'color_identity' else 105)
+            table.setColumnWidth(column, 300 if key in {'name', 'display_name'} else 120 if key in {'deck_usage', 'location', 'date_added'} else 88 if key == 'color_identity' else 105)
         for column, (key, _title) in enumerate(columns):
             if key == 'color_identity':
                 table.setItemDelegateForColumn(column, ColorDelegate(table))
@@ -567,7 +875,7 @@ class TrackerWindow(QMainWindow):
         if not hasattr(self, '_state_timer'):
             return
         self._state_timer.stop()
-        state = {'geometry': encode_state(self.saveGeometry()), 'splitter': encode_state(self.split.saveState()), 'headers': {key: encode_state(header.saveState()) for key, header in self._headers().items()}, 'filters': {'catalog': self.catalog_filters.values(), 'inventory': self.inventory_filters.values(), 'deck_cards': self.deck_panel.card_filters.values()}, 'deck_query': self.deck_panel.deck_query.text(), 'inventory_grid': self.inventory_browser.stack.currentIndex() == 1, 'decks_grid': self.deck_panel.overview_stack.currentIndex() == 1, 'deck_grid': self.deck_panel.detail_stack.currentIndex() == 1, 'deck_id': self.deck_panel.current_id, 'tab': self.tabs.currentIndex()}
+        state = {'geometry': encode_state(self.saveGeometry()), 'splitter': encode_state(self.split.saveState()), 'headers': {key: encode_state(header.saveState()) for key, header in self._headers().items()}, 'filters': {'catalog': self.catalog_filters.values(), 'inventory': self.inventory_filters.values(), 'deck_cards': self.deck_panel.card_filters.values()}, 'deck_query': self.deck_panel.deck_query.text(), 'inventory_grid': self.inventory_browser.grid_mode, 'decks_grid': self.deck_panel.overview_grid_mode, 'deck_grid': self.deck_panel.detail_grid_mode, 'deck_id': self.deck_panel.current_id, 'tab': self.tabs.currentIndex()}
         self.store.set_preference('ui_state', json.dumps(state, ensure_ascii=False))
 
     def _view_changed(self, *_args):
@@ -636,7 +944,9 @@ class TrackerWindow(QMainWindow):
                 grid.viewport().update()
 
     def open_card_viewer(self):
-        if self.tabs.currentIndex() == 2:
+        if self.tabs.currentIndex() == 1 and self.inventory_pages.currentWidget() is self.copy_view:
+            row = self.copy_view._selected_copy()
+        elif self.tabs.currentIndex() == 2:
             row = self.deck_panel.current_row
         else:
             table = self.catalog_table if self.tabs.currentIndex() == 0 else self.inventory_table
@@ -644,7 +954,12 @@ class TrackerWindow(QMainWindow):
         if not row:
             return
         finish = row.get('finish') or (self.finish.currentText() if self.tabs.currentIndex() == 0 else '')
-        viewer = CardViewer(self, row['card_id'], self.image_dir, self._preview_pixmap, foil=finish == 'Foil', double_faced=' // ' in str(row.get('name') or ''))
+        origin_rect = QRect(self.preview_image.mapToGlobal(QPoint(0, 0)), self.preview_image.size())
+        viewer = CardViewer(
+            self, row['card_id'], self.image_dir, self._preview_pixmap,
+            foil=finish == 'Foil', double_faced=' // ' in str(row.get('name') or ''),
+            origin_rect=origin_rect,
+        )
         self._viewer = viewer
         viewer.finished.connect(lambda _result: setattr(self, '_viewer', None))
         viewer.showFullScreen()
@@ -659,12 +974,18 @@ class TrackerWindow(QMainWindow):
         if not any((value for key, value in filters.items() if key != 'languages')) and filters['languages'] is None:
             self._catalog_search = None
             self.catalog_model.replace([])
+            self.catalog_content.setCurrentIndex(1)
+            self.catalog_empty_title.setText(tr('Search the card catalog'))
+            self.catalog_empty_detail.setText(tr('Search by card name, set, or collector number to see individual printings.'))
             self.catalog_more.hide()
             set_widget_text(self.status, 'Enter a search or choose a filter.')
             return
         self._catalog_search = filters
         rows = self.store.search_cards(query, color=color, rarity=rarity, edition=filters['edition'], finish=filters['finish'], usage=filters['usage'], limit=500, offset=0, languages=filters['languages'])
         self.catalog_model.replace(self._with_deck_usage(rows))
+        self.catalog_content.setCurrentIndex(0 if rows else 1)
+        self.catalog_empty_title.setText(tr('No matching printings'))
+        self.catalog_empty_detail.setText(tr('Try a different name or remove one or more filters.'))
         self.catalog_more.setVisible(len(rows) == 500)
         set_widget_text(self.status, f'{len(rows)} printings loaded' + (' · more available' if len(rows) == 500 else ''))
         if rows:
@@ -680,6 +1001,8 @@ class TrackerWindow(QMainWindow):
             return
         rows = self.store.search_cards(filters['query'], color=filters['color'], rarity=filters['rarity'], edition=filters['edition'], finish=filters['finish'], usage=filters['usage'], limit=500, offset=len(self.catalog_model.rows), languages=filters['languages'])
         self.catalog_model.append(self._with_deck_usage(rows))
+        if self.catalog_model.rows:
+            self.catalog_content.setCurrentIndex(0)
         self.catalog_more.setVisible(len(rows) == 500)
         count = len(self.catalog_model.rows)
         set_widget_text(self.status, f'{count} printings loaded' + (' · more available' if len(rows) == 500 else ''))
@@ -715,6 +1038,8 @@ class TrackerWindow(QMainWindow):
                         self.inventory_table.selectRow(index.row())
                     break
         set_widget_text(self.summary, f'{copies:,} copies  ·  ${total:,.2f}' + (f'  ·  {missing} without a price' if missing else ''))
+        if hasattr(self, 'copy_view'):
+            self.copy_view.refresh()
 
     def _with_deck_usage(self, rows):
         usage = self.deck_store.usage()
@@ -750,6 +1075,7 @@ class TrackerWindow(QMainWindow):
         if source == 'inventory':
             menu.addAction('Add one copy', lambda: self.adjust(1))
             menu.addAction('Remove one copy', lambda: self.adjust(-1))
+            menu.addAction('View physical copies…', lambda: self.open_copy_list(row))
             menu.addAction('Change finish…', self.change_finish)
             menu.addAction('Correct printing…', self.correct_inventory_printing)
             menu.addAction('Add to a deck…', lambda: self.deck_panel.add_from_card(row))
@@ -765,6 +1091,36 @@ class TrackerWindow(QMainWindow):
         self.refresh_inventory()
         self.catalog_model.replace(self._with_deck_usage(self.catalog_model.rows))
 
+    def open_copy_list(self, row=None):
+        if not isinstance(row, dict):
+            row = None
+        self.copy_view.set_scope(row)
+        self.inventory_pages.setCurrentWidget(self.copy_view)
+        selected = self.copy_view._selected_copy()
+        if selected is None and self.copy_view.proxy.rowCount():
+            first = self.copy_view.proxy.index(0, 0)
+            self.copy_view.table.setCurrentIndex(first)
+            self.copy_view.table.selectRow(first.row())
+            selected = self.copy_view._selected_copy()
+        if selected:
+            self._queue_preview(selected)
+        elif row:
+            self._queue_preview(row)
+        else:
+            self._clear_preview()
+
+    def _show_collection_page(self):
+        self.inventory_pages.setCurrentWidget(self.collection_page)
+
+    def open_wishlist(self):
+        WishlistDialog(self.store, self.extras, self).exec()
+
+    def open_collection_progress(self):
+        CollectionProgressDialog(self.store, self).exec()
+
+    def open_table_tools(self):
+        TableToolsDialog(self).exec()
+
     def _deck_preview(self, row):
         if self.tabs.currentIndex() == 2:
             if row:
@@ -777,6 +1133,7 @@ class TrackerWindow(QMainWindow):
             return
         row = self._row(current)
         if row:
+            self.add_box.show()
             self.finish.clear()
             if row['nonfoil_available']:
                 self.finish.addItem('Normal')
@@ -784,6 +1141,8 @@ class TrackerWindow(QMainWindow):
                 self.finish.addItem('Foil')
             self.quantity.setValue(1)
             self._queue_preview(dict(row, finish=self.finish.currentText()))
+        else:
+            self.add_box.hide()
 
     def _catalog_finish_changed(self, finish):
         if self.tabs.currentIndex() == 0 and self.catalog_table.currentIndex().isValid():
@@ -796,7 +1155,7 @@ class TrackerWindow(QMainWindow):
             self._queue_preview(row)
 
     def _tab_changed(self, index):
-        self.add_box.setVisible(index == 0)
+        self.add_box.setVisible(index == 0 and self.catalog_table.currentIndex().isValid())
         if index == 2:
             if self.deck_panel.current_id is None:
                 self.deck_panel.refresh_overview()
@@ -827,6 +1186,8 @@ class TrackerWindow(QMainWindow):
         self.preview_image.set_foil(False)
         set_widget_text(self.preview_image, 'Select a card')
         self.caption.clear()
+        if self.tabs.currentIndex() == 0:
+            self.add_box.hide()
 
     def _queue_preview(self, row):
         self.preview_cancel.set()
@@ -898,6 +1259,9 @@ class TrackerWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, 'preview_image'):
             self._scale_preview()
+        if self._catalog_sync_overlay is not None:
+            self._catalog_sync_overlay.setGeometry(self.central_widget.geometry())
+            self._catalog_sync_overlay.raise_()
         self._schedule_alignment()
         self._queue_state_save()
 
@@ -1033,7 +1397,12 @@ class TrackerWindow(QMainWindow):
         set_language(self.language)
         self.store.set_preference('language', self.language)
         self.store.set_preference('image_download_mode', options['image_mode'])
-        self.store.set_preference('image_download_languages', ','.join(options['image_languages']))
+        selected_card_languages = sorted({str(code).lower() for code in options['image_languages'] if code})
+        self.store.set_preference('image_download_languages', ','.join(selected_card_languages))
+        self.store.set_preference('card_filter_languages', ','.join(selected_card_languages))
+        self.store.set_preference('scanner_filter_languages', ','.join(selected_card_languages))
+        for filters in (self.catalog_filters, self.deck_panel.card_filters):
+            filters.languages.set_selected_languages(selected_card_languages)
         self.store.set_preference('theme', options['theme'])
         self.store.set_preference('scanner_stabilize', options['scanner_stabilize'])
         self._change_theme(options['theme'] == 'light')
@@ -1129,7 +1498,7 @@ class TrackerWindow(QMainWindow):
             QTimer.singleShot(0, self._startup)
 
     def _startup(self):
-        self.central_widget.setEnabled(False)
+        self._indexing(True)
 
         def sync():
             compact_cache(self.image_dir)
@@ -1174,7 +1543,24 @@ class TrackerWindow(QMainWindow):
         if not self.closing:
             self.central_widget.setEnabled(not active)
             if active:
-                set_widget_text(self.status, 'Indexing catalog…')
+                set_widget_text(self.status, 'Synchronizing the local catalog…')
+                if self._catalog_blur_effect is None:
+                    self._catalog_blur_effect = QGraphicsBlurEffect(self.central_widget)
+                    self._catalog_blur_effect.setBlurRadius(13)
+                    self.central_widget.setGraphicsEffect(self._catalog_blur_effect)
+                if self._catalog_sync_overlay is None:
+                    self._catalog_sync_overlay = CatalogSyncOverlay(self, self.language)
+                self._catalog_sync_overlay.setGeometry(self.central_widget.geometry())
+                self._catalog_sync_overlay.show()
+                self._catalog_sync_overlay.raise_()
+                self._catalog_sync_overlay.setFocus(Qt.FocusReason.OtherFocusReason)
+            else:
+                self.central_widget.setGraphicsEffect(None)
+                self._catalog_blur_effect = None
+                if self._catalog_sync_overlay is not None:
+                    self._catalog_sync_overlay.hide()
+                    self._catalog_sync_overlay.deleteLater()
+                    self._catalog_sync_overlay = None
 
     @Slot(str, object, object)
     def _task_finished(self, name, result, error):
@@ -1218,7 +1604,7 @@ class TrackerWindow(QMainWindow):
             self._show_image_choice(result, scanner=name == 'scanner_estimate')
             return
         if name == 'startup':
-            self.central_widget.setEnabled(True)
+            self._indexing(False)
             self.update_button.setEnabled(True)
             if error:
                 set_widget_text(self.status, f'Catalog preparation failed: {error}')
@@ -1615,8 +2001,15 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName('MTG Card Collection Tracker')
     app.setStyle('Fusion')
-    window = TrackerWindow()
+    splash = StartupSplash(ICON_PATH)
+    splash.show()
+    app.processEvents()
+    window = TrackerWindow(startup=False, startup_splash=splash)
     window.showMaximized()
+    app.processEvents()
+    splash.set_progress(100, tr('Ready', window.language))
+    QTimer.singleShot(220, splash.close)
+    QTimer.singleShot(0, window._start_after_first_run_check)
     return app.exec()
 if __name__ == '__main__':
     raise SystemExit(main())

@@ -157,7 +157,7 @@ class CardFilters(QWidget):
         self.languages.set_selected_languages(None)
         self._changed()
 
-    def restore(self, values):
+    def restore(self, values, emit=True):
         widgets = (self.query, self.edition, self.color, self.rarity, self.finish, self.usage)
         for widget in widgets:
             widget.blockSignals(True)
@@ -170,7 +170,8 @@ class CardFilters(QWidget):
         finally:
             for widget in widgets:
                 widget.blockSignals(False)
-        self._changed()
+        if emit:
+            self._changed()
 
 def matches_card(row, filters):
     query = filters['query'].casefold()

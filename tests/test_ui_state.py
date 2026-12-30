@@ -45,7 +45,8 @@ class UiStateTests(unittest.TestCase):
             restored = TrackerWindow(p / "db", p / "catalog", p / "images", startup=False)
             try:
                 self.assertEqual(restored.tabs.currentIndex(), 1)
-                self.assertEqual(restored.inventory_browser.stack.currentIndex(), 1)
+                self.assertTrue(restored.inventory_browser.grid_mode)
+                self.assertEqual(restored.inventory_browser.stack.currentIndex(), 2)
                 self.assertEqual(restored.inventory_filters.query.text(), "Island")
                 self.assertEqual(restored.inventory_filters.finish.currentData(), "Foil")
                 self.assertEqual(restored.inventory_table.columnWidth(0), 321)

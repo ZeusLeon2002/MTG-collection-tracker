@@ -43,11 +43,12 @@ class ScannerDialog(QDialog):
     inventory_changed = Signal()
     preview_ready = Signal(int, object)
 
-    def __init__(self, store, database_path, image_dir, parent=None):
+    def __init__(self, store, database_path, image_dir, parent=None, assembly_session=None):
         super().__init__(parent)
         self.store = store
         self.database_path = Path(database_path)
         self.image_dir = Path(image_dir)
+        self.assembly_session = assembly_session
         self.setWindowTitle('Scan cards')
         self.resize(1060, 760)
         self.setMinimumSize(800, 600)
@@ -161,12 +162,20 @@ class ScannerDialog(QDialog):
         right.addLayout(search)
         self.finish = QComboBox()
         right.addWidget(self.finish)
+        self.assembly_choice = QComboBox()
+        self.assembly_choice.setVisible(self.assembly_session is not None)
+        right.addWidget(self.assembly_choice)
         add = QPushButton('Add to pending')
+        if self.assembly_session is not None:
+            set_widget_text(add, 'Confirm deck match')
         add.clicked.connect(self.add_selected)
         right.addWidget(add)
         body.addLayout(right, 2)
         layout.addLayout(body, 3)
-        layout.addWidget(QLabel('Pending cards · review finish and quantity before saving'))
+        self.pending_label = QLabel('Pending cards · review finish and quantity before saving')
+        if self.assembly_session is not None:
+            set_widget_text(self.pending_label, 'Deck assembly matches are recorded in the checklist.')
+        layout.addWidget(self.pending_label)
         self.pending = QTableWidget(0, 4)
         self.pending.setHorizontalHeaderLabels(['Card', 'Set', 'Finish', 'Quantity'])
         self.pending.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -176,15 +185,22 @@ class ScannerDialog(QDialog):
         actions = QHBoxLayout()
         remove = QPushButton('Remove selected')
         remove.clicked.connect(self.remove_pending)
+        self.remove_pending_button = remove
         actions.addWidget(remove)
         actions.addStretch()
         save = QPushButton('Add to collection')
+        if self.assembly_session is not None:
+            set_widget_text(save, 'Done')
         save.clicked.connect(self.save_pending)
         actions.addWidget(save)
         close = QPushButton('Close')
         close.clicked.connect(self.reject)
         actions.addWidget(close)
         layout.addLayout(actions)
+        if self.assembly_session is not None:
+            self.pending_label.hide()
+            self.pending.hide()
+            self.remove_pending_button.hide()
 
     def start_camera(self):
         if self.closing or self.runtime is not None:
@@ -277,9 +293,18 @@ class ScannerDialog(QDialog):
         if self.gate.observe(automatic_id):
             card = next((r for r in allowed if r['card_id'] == automatic_id), None)
             if card:
-                finish = 'Normal' if card['nonfoil_available'] else 'Foil'
-                self._append(card, finish, 1)
-                set_widget_text(self.status, f'Added to pending: {card['name']}.')
+                if self.assembly_session is not None:
+                    choices = self.assembly_session.options_for(card)
+                    if len(choices) == 1 and self.assembly_session.record(card, choices[0]):
+                        set_widget_text(self.status, tr('Deck match confirmed: {name}.').format(name=card.get('display_name') or card['name']))
+                    elif not choices:
+                        set_widget_text(self.status, tr('This card does not match an unfinished deck slot.'))
+                    else:
+                        set_widget_text(self.status, tr('Several deck slots match. Select the intended slot and confirm.'))
+                else:
+                    finish = 'Normal' if card['nonfoil_available'] else 'Foil'
+                    self._append(card, finish, 1)
+                    set_widget_text(self.status, f'Added to pending: {card['name']}.')
 
     def _show_candidates(self, rows):
         old_id = self.selected_id
@@ -325,6 +350,19 @@ class ScannerDialog(QDialog):
         if not 0 <= index < len(self.candidates):
             return
         card = self.candidates[index]
+        if self.assembly_session is not None:
+            self.assembly_choice.clear()
+            for requirement_index, copy_id in self.assembly_session.options_for(card):
+                requirement = self.assembly_session.rows[requirement_index]
+                label = f"{requirement.get('display_name') or requirement['name']} · {requirement['set_code']} {requirement['collector_number']} · {requirement['finish']} · {'Proxy' if requirement['proxy'] else 'Exact'} · {self.assembly_session.found[requirement_index]}/{requirement['quantity']}"
+                if copy_id is not None:
+                    detail = next((copy for copy in self.assembly_session.copy_details.get(requirement_index, []) if copy['copy_id'] == copy_id), {})
+                    label += f" · Copy #{copy_id}"
+                    if detail.get('condition'):
+                        label += f" · {detail['condition']}"
+                    if detail.get('location'):
+                        label += f" · {detail['location']}"
+                self.assembly_choice.addItem(label, (requirement_index, copy_id))
         if card['card_id'] == self.selected_id:
             return
         self.selected_id = card['card_id']
@@ -382,9 +420,20 @@ class ScannerDialog(QDialog):
 
     def add_selected(self):
         index = self.candidate_list.currentRow()
-        if not 0 <= index < len(self.candidates) or not self.finish.currentText():
+        if not 0 <= index < len(self.candidates):
             return
         card = self.candidates[index]
+        if self.assembly_session is not None:
+            requirement_index = self.assembly_choice.currentData()
+            if requirement_index is None:
+                set_widget_text(self.status, tr('No unfinished deck slot matches this printing.'))
+                return
+            if self.assembly_session.record(card, requirement_index):
+                self.gate.mark_added(card['card_id'])
+                set_widget_text(self.status, tr('Deck match confirmed: {name}.').format(name=card.get('display_name') or card['name']))
+            return
+        if not self.finish.currentText():
+            return
         self._append(card, self.finish.currentText(), 1)
         self.gate.mark_added(card['card_id'])
         set_widget_text(self.status, f'Added to pending: {card['name']}.')
@@ -423,6 +472,9 @@ class ScannerDialog(QDialog):
             self.pending.removeRow(row)
 
     def save_pending(self):
+        if self.assembly_session is not None:
+            self.accept()
+            return
         entries = []
         for row in range(self.pending.rowCount()):
             item = self.pending.item(row, 0)

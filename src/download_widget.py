@@ -8,13 +8,17 @@ class DownloadIndicator(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName('downloadIndicator')
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(10)
         self.label = QLabel()
+        self.label.setObjectName('activityLabel')
         self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setWordWrap(True)
         layout.addWidget(self.label, 1)
         self.bar = QProgressBar()
+        self.bar.setObjectName('activityProgress')
         self.bar.setMinimumWidth(140)
         self.bar.setMaximumWidth(260)
         layout.addWidget(self.bar)

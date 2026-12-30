@@ -2,5 +2,6 @@
   "venvPath": ".",
   "venv": ".venv",
   "pythonVersion": "3.10",
+  "extraPaths": ["src"],
   "exclude": [".venv", "build", "dist", "legacy", "**/__pycache__"]
 }

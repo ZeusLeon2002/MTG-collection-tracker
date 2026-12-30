@@ -1,6 +1,6 @@
 # Building and publishing releases
 
-This repository is both the public source repository and the release host. The app checks the latest stable GitHub Release in the repository configured in `app_version.py`. GitHub Releases stores the Windows and Debian installers; no separate server or personal access token is required.
+This repository is both the public source repository and the release host. The app checks the latest stable GitHub Release in the repository configured in `src/app_version.py`. GitHub Releases stores the Windows and Debian installers; no separate server or personal access token is required.
 
 ## Before the first public release
 
@@ -19,7 +19,7 @@ GitHub calculates a SHA-256 digest for each release asset. The app checks the as
 
 ## Publishing updates
 
-1. Increment `VERSION` in `app_version.py` using `major.minor.patch`.
+1. Increment `VERSION` in `src/app_version.py` using `major.minor.patch`.
 2. Update `packaging/release_notes.md`.
 3. Push the changes to the default branch.
 4. Run the workflow with **publish** checked.
@@ -30,7 +30,7 @@ The workflow refuses to overwrite an existing version tag and refuses publicatio
 
 - **Windows 10/11 x64:** run `MTG-Collection-Tracker-Setup.exe`. It installs for the current user, creates a Start menu shortcut, and bundles Tesseract with English OCR data.
 - **Debian/Ubuntu x64:** open `mtg-collection-tracker_amd64.deb` with the system package installer. The package requires glibc 2.35 or later and recommends Tesseract OCR, English OCR data, and PolicyKit. The app can use PolicyKit to install a downloaded update.
-- **Other Linux distributions:** the portable one-file build can be created with `build_linux.sh`, but automatic package installation is only enabled for Debian-based systems.
+- **Other Linux distributions:** the portable one-file build can be created with `scripts/build_linux.sh`, but automatic package installation is only enabled for Debian-based systems.
 
 The collection database, saved preferences, downloaded catalog and image cache are kept in the user's data directory, outside the installation directory. Normal app updates do not replace these files. SQLite migrations retain existing data and create a backup before the legacy schema migration. Ask users to back up their data before testing an older app build; an old build may not understand fields introduced by a newer version.
 
@@ -45,7 +45,7 @@ Use Ubuntu 22.04 or a compatible x86-64 system:
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-build.txt
-./build_linux.sh
+./scripts/build_linux.sh
 ./packaging/linux/build_deb.sh
 ```
 
@@ -58,9 +58,9 @@ Install Inno Setup 6. Then run in PowerShell:
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
-.\build_windows.ps1
+.\scripts\build_windows.ps1
 .\packaging\windows\prepare_tesseract.ps1
-$version = (& .\.venv\Scripts\python.exe -c "from app_version import VERSION; print(VERSION)").Trim()
+$version = (& .\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'src'); from app_version import VERSION; print(VERSION)").Trim()
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows\installer.iss
 ```
 

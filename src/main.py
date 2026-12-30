@@ -13,6 +13,7 @@ from typing import Iterable, Literal, overload
 from urllib.parse import urlparse
 from uuid import UUID
 import requests
+from app_paths import CATALOG_DIR
 from network_status import NetworkUnavailable, tracked_request
 from download_progress import activity
 from http_transport import RequestCancelled, ServiceRestricted, pooled_get
@@ -84,7 +85,7 @@ def get_default_cards(metadata: dict | None=None):
 
 def update_catalog(force: bool=False, output_dir: Path | None=None) -> tuple[Path, int, bool]:
     if output_dir is None:
-        output_dir = Path(__file__).resolve().parent / 'price_data'
+        output_dir = CATALOG_DIR
     metadata = get_bulk_metadata()
     remote_timestamp = _updated_at(metadata).replace(microsecond=0)
     local_catalogs = [(path, _catalog_timestamp(path)) for path in output_dir.glob('mtg_card_data_all_*.csv')]
@@ -267,7 +268,7 @@ def write_cards_csv(cards: Iterable[Card], date: str, output_dir: Path | None=No
 
 def write_cards_csv(cards: Iterable[Card], date: str, output_dir: Path | None=None, *, return_count: bool=False) -> Path | tuple[Path, int]:
     if output_dir is None:
-        output_dir = Path(__file__).resolve().parent / 'price_data'
+        output_dir = CATALOG_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f'mtg_card_data_all_{date}.csv'
     iterator = iter(cards)
